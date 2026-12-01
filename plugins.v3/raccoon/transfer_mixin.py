@@ -75,7 +75,11 @@ class TransferMixin:
 
     @staticmethod
     def _relative_file_name(name):
-        if not isinstance(name, str) or not name or "\\" in name or ":" in name:
+        # 冒号只拦行首的 Windows 盘符（C:...）：文件名中部的冒号在
+        # POSIX 上完全合法（Mission: Impossible 等常见种子名），
+        # 一刀切会把整种校验误杀为 unknown（审查 P1-2）。
+        if not isinstance(name, str) or not name or "\\" in name \
+                or re.match(r"^[A-Za-z]:", name):
             raise SafetyError("文件名不是安全的相对路径")
         parts = name.split("/")
         if any(part in ("", ".", "..") or any(ord(c) < 32 or ord(c) == 127 for c in part)

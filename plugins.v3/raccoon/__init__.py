@@ -37,7 +37,7 @@ from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 from app.sdk.services import DownloaderHelper
 
-from .adult import ADULT_VIDEO_EXTS, adult_code_of, atomic_write_bytes, atomic_write_text, fallback_meta_from_name, serialize_nfo
+from .adult import ADULT_SUBTITLE_EXTS, ADULT_VIDEO_EXTS, adult_code_of, atomic_write_bytes, atomic_write_text, fallback_meta_from_name, serialize_nfo
 from .javdb import (JavDBAuthError, JavDBClient, JavDBError, JavDBNetworkError,
                    JavDBOutcomeKind, JavDBProtocolError, JavDBRateLimitError,
                    pick_actor_avatar)
@@ -89,7 +89,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊"
     plugin_desc = "qBit 转移TR 做种、删片删歌腾空间、清死种、成人刮削入库，一手包办。适配飞牛影视。"
     plugin_icon = "raccoon.png"
-    plugin_version = "0.9.93"
+    plugin_version = "0.9.94"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoon_"
@@ -131,6 +131,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     _adult_det_busy = False
     _adult_client = None
     _ADULT_VIDEO_EXTS = ADULT_VIDEO_EXTS
+    _ADULT_SUBTITLE_EXTS = ADULT_SUBTITLE_EXTS
     _music_enabled = False
     _bt_backup = "/BT_backup"
 

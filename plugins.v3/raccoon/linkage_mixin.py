@@ -704,7 +704,12 @@ class LinkageMixin:
 
     def _process_tail_cleanup_pending(self):
         pending = self._state.get("tail_cleanup_pending", {})
-        if not pending or not self._side_effects_allowed():
+        adult_pending = self._state.get("adult_tail_cleanup_pending", {})
+        # 两个待办字典都空才收工（审查 P0-3）：旧写法只看视频字典，
+        # 它为空时函数提前返回，后面的成人尾清永远轮不到处理，
+        # 条目被静默饿死、无限期滞留。
+        if (not pending and not adult_pending) \
+                or not self._side_effects_allowed():
             return
         changed = False
         try:
@@ -789,9 +794,13 @@ class LinkageMixin:
         except Exception as e:
             logger.error(f"浣熊 获取下载器失败，保留联动尾清任务 {thash}: {type(e).__name__}")
             return
-        if qb_inst is None or tr_inst is None:
-            self._audit_records_kept(thash, title, "qB/TR 任一下载器不可用，保留尾清待办")
+        if qb_inst is None and tr_inst is None:
+            self._audit_records_kept(thash, title, "qB 与 TR 都不可用，保留尾清待办")
             return False
+        # 只配了一个下载器时（审查 P0-3）：下面的循环本来就跳过
+        # inst is None 的一侧、并把「全量清单里没有」算作该侧已完成，
+        # 所以单下载器只需核验清理已配置的那个即可，与 README
+        # 「只用一个也行」的口径一致；旧写法任一为空就整体堵死。
         ok_all = True
         removed = []
         for label, inst in (("TR", tr_inst), ("qB", qb_inst)):

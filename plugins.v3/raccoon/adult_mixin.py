@@ -156,7 +156,7 @@ class AdultMixin:
             return "failed", f"成人目标目录不安全：{exc}", code, 0, None, []
         # 库侧文件名按主流刮削方案归一：带番号条目的视频改纯番号名
         # （单文件用番号本身，多文件按原名排序编号 -CD1、-CD2），字幕
-        # 等同名附属文件跟随对应视频改名；下载侧是做种文件，名字不动
+        # 附属文件跟随对应视频改名；下载侧是做种文件，名字不动
         # （硬链接两边名字本来就独立，台账按 inode 记账不受影响）。
         # 无番号条目没有可依的番号，保持原名。
         def _rel_of(source):
@@ -184,16 +184,22 @@ class AdultMixin:
                 else:
                     stem = os.path.splitext(os.path.basename(source))[0]
                     new_name = None
-                    for video, video_stem in match_order:
-                        if stem == video_stem or (
-                            stem.startswith(video_stem)
-                            and stem[len(video_stem):len(video_stem) + 1] in (".", "_", "-", " ")
-                        ):
-                            new_name = new_stems[video] + stem[len(video_stem):] + ext
-                            break
-                    if new_name is None and len(videos) == 1:
-                        tail = stem[stem.index("."):] if "." in stem else ""
-                        new_name = code + tail + ext
+                    # 跟随改名只给字幕（审查 P0-2）：种子自带的
+                    # poster.jpg / cover.jpg / movie.nfo 等附属文件若也
+                    # 按视频 stem 改名，会被改成 <番号>.jpg / <番号>.nfo，
+                    # 与刮削预置的背景图和随后落盘的同名 NFO 撞名，整条
+                    # 整理回滚。非字幕附属一律保持原名。
+                    if ext.lower() in self._ADULT_SUBTITLE_EXTS:
+                        for video, video_stem in match_order:
+                            if stem == video_stem or (
+                                stem.startswith(video_stem)
+                                and stem[len(video_stem):len(video_stem) + 1] in (".", "_", "-", " ")
+                            ):
+                                new_name = new_stems[video] + stem[len(video_stem):] + ext
+                                break
+                        if new_name is None and len(videos) == 1:
+                            tail = stem[stem.index("."):] if "." in stem else ""
+                            new_name = code + tail + ext
                     if new_name is None:
                         new_name = os.path.basename(source)
                 dest_rels[source] = os.path.join(folder, new_name) if folder else new_name
@@ -228,6 +234,14 @@ class AdultMixin:
             # 本条的搜索已用完当前账号：轮巡到下一个账号，下一条
             # 入库从新账号开始（v0.9.86 多账号轮巡）。
             self._adult_rotate_account()
+        # 保留产物名（审查 P0-2 第二道防线）：刮削结论已定时，随后的
+        # 落盘步会写 <番号>.nfo；封面预置成功时还会写 <番号>.jpg
+        # （背景图）与 <番号>-poster.jpg（海报）。种子自带的同名附属
+        # 文件链到这些位置必然撞名——在链接循环里跳过它并记日志，
+        # 绝不让一个附属文件把整条整理拖进回滚。
+        reserved_dests = set()
+        if code and resolved is not None:
+            reserved_dests.add(os.path.join(dest_dir, code + ".nfo"))
         if code and resolved and resolved[0] == "meta":
             cover_bytes = None
             try:
@@ -244,6 +258,9 @@ class AdultMixin:
                             continue
                         stems.append(os.path.splitext(os.path.join(dest_dir, dest_rels[source]))[0])
                     self._adult_place_cover_images(stems, cover_bytes, code=code)
+                    reserved_dests.add(os.path.join(dest_dir, code + ".jpg"))
+                    reserved_dests.add(
+                        os.path.join(dest_dir, code + "-poster.jpg"))
                 except (OSError, SafetyError) as exc:
                     logger.warning(f"浣熊 成人封面预置失败（不阻塞整理） {name}: {exc}")
         links = self._state.setdefault("adult_links", {})
@@ -258,6 +275,13 @@ class AdultMixin:
                 rel = dest_rels[source]
                 destination = os.path.join(dest_dir, rel)
                 validate_path(destination, lib_root, include_root=False)
+                if destination in reserved_dests and (
+                    os.path.splitext(source)[1].lower()
+                    not in self._ADULT_VIDEO_EXTS
+                ):
+                    logger.warning(
+                        f"浣熊 成人整理跳过与刮削产物同名的附属文件 {name}: {rel}")
+                    continue
                 source_stat = os.lstat(source)
                 if not os.path.isfile(source) or os.path.islink(source):
                     raise SafetyError(f"源不是普通文件：{rel}")

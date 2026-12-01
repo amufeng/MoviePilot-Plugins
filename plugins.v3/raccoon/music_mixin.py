@@ -365,7 +365,11 @@ class MusicMixin:
         action_id = item.setdefault("id", uuid.uuid4().hex)
         kind = item.get("mkind") or item.get("kind")
         pair_map = self._music_base_map if kind == "base" or item.get("key") in self._music_base_map else self._music_album_map
-        pair = pair_map.get(item.get("key"), {})
+        # 账本缺席时与 _music_gates_pass 对齐（审查 P0-4）：闸门已按
+        # 待删项自带的 view/src 快照放行，执行侧若仍只查账本会拿到
+        # 空配对、source=None，删除必败、待删项永远执行不掉。
+        pair = pair_map.get(item.get("key")) or {
+            "view": item.get("view"), "src": item.get("src")}
         source = pair.get("src") if item.get("twin") == pair.get("view") else pair.get("view")
         root = self._music_library_root if item.get("twin") == pair.get("view") else self._music_download_root
         if not self._begin_action(action_id, item):

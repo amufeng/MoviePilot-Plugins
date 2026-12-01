@@ -696,7 +696,15 @@ class UIMixin:
 
     @staticmethod
     def _dir_has_files(path):
-        if not path or not os.path.isdir(path):
+        if not path:
+            return False
+        # 两个调用点（动态河与首页计数）问的都是同一件事：这个失败
+        # 条目在下载目录里是否还有东西。条目本身是单个文件时同样
+        # 算「有」——只认目录会让单文件条目的整理失败永远不被
+        # 计数、无声消失（审查 P1-6）。
+        if os.path.isfile(path):
+            return True
+        if not os.path.isdir(path):
             return False
         for _base, _dirs, files in os.walk(path):
             if files:
@@ -857,7 +865,20 @@ class UIMixin:
         missing_kinds = self._linkage_missing_kinds(n_links_live,
                                                     n_albums_live)
         hero_note = ""
-        if n_pending:
+        # 最高优先级（审查 P1-6）：只读冻结与目录校验失败是最严重
+        # 的故障，旧状态行完全不查这两项，插件冻死时首页照样可能
+        # 显示绿点「一切正常」，用户无从察觉。
+        if getattr(self, "_state_conflict", False):
+            hero_tone, hero_title = "bad", "状态存档冲突，插件已只读冻结"
+            hero_note = ("删除、转种等动作已全部暂停保护数据；"
+                         "先不要在别处改动插件数据，重启 MoviePilot 后"
+                         "若仍出现，请把这条提示告诉维护者")
+        elif getattr(self, "_path_root_errors", False):
+            hero_tone, hero_title = "bad", "目录配置未通过安全检查"
+            hero_note = ("有目录路径校验没通过，相关功能已暂停；"
+                         "去「设定 - 目录」核对所选目录是否还存在、"
+                         "路径是否正确，再回设置页重新选一次")
+        elif n_pending:
             hero_tone, hero_title = "warn", f"有 {n_pending} 项等你批准"
         elif n_blocked:
             hero_tone, hero_title = "bad", f"有 {n_blocked} 个转种受阻"

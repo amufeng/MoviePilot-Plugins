@@ -13,6 +13,13 @@ ADULT_VIDEO_EXTS = frozenset({
     ".mpg", ".rmvb", ".ts", ".webm", ".wmv",
 })
 
+# 只有字幕附属文件跟随视频改名（整理时改成与视频同 stem，播放器才
+# 能自动加载）；图片、NFO 等其他附属文件一律保持原名——它们改成
+# <番号> 名会与刮削预置的背景图/海报/NFO 产物撞名（审查 P0-2）。
+ADULT_SUBTITLE_EXTS = frozenset({
+    ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup",
+})
+
 _STOP_CODES = frozenset({
     "H264", "H265", "X264", "X265", "HEVC", "AVC", "AAC", "DTS",
     "WEB", "BLURAY", "DDP", "MP4", "MKV",
