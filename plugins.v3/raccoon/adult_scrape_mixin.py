@@ -41,7 +41,7 @@ class AdultScrapeMixin:
     # account; bursts are what get such accounts flagged. Three
     # structural guards, all enforced in code rather than by habit:
     _ADULT_API_MIN_INTERVAL = 3.0     # seconds between JavDB-bound requests
-    _ADULT_TITLE_MIN_INTERVAL = 20.0  # seconds between title scrapes in a pass
+    _ADULT_TITLE_MIN_INTERVAL = 5.0  # seconds between title scrapes in a pass
     _ADULT_BREAKER_THRESHOLD = 3      # consecutive failures before cooldown
     _ADULT_BREAKER_COOLDOWN = 7200.0  # seconds the circuit breaker stays open
 
@@ -791,7 +791,7 @@ class AdultScrapeMixin:
         accounts space independently — that independence is the
         rotation speedup."""
         # 读槽与回写槽各进一次状态锁（审查 P0-1），中间的等待
-        # 睡眠留在锁外——把 20 秒睡进锁里正是 重-1 要拆掉的形状。
+        # 睡眠留在锁外——把 5 秒睡进锁里正是 重-1 要拆掉的形状。
         primary = user == str(getattr(self, "_adult_javdb_user", "") or "")
         with _state_guard(self):
             last_by = self._state.setdefault("adult_scrape_last_title_by", {})
