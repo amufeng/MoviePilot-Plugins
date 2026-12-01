@@ -18,7 +18,8 @@ from typing import Optional
 from app.db.oper.transferhistory import TransferHistoryOper
 
 from .common import _serialized_state, logger
-from .downloaders import (DownloaderGateway, query_torrents as _dl_query_torrents,
+from .downloaders import (DownloaderGateway, filter_tracker_urls,
+                          query_torrents as _dl_query_torrents,
                           tget as _dl_tget, thash as _dl_thash)
 from .safety import SafetyError
 
@@ -83,6 +84,144 @@ class TransferMixin:
         if n < 0:
             raise ValueError("bdecode negative string length")
         return data[j + 1:j + 1 + n], j + 1 + n
+
+    @staticmethod
+    def _bencode(value):
+        if isinstance(value, bool):
+            raise TypeError("bencode does not accept bool")
+        if isinstance(value, int):
+            return b"i" + str(value).encode("ascii") + b"e"
+        if isinstance(value, str):
+            value = value.encode("utf-8")
+        if isinstance(value, (bytes, bytearray)):
+            value = bytes(value)
+            return str(len(value)).encode("ascii") + b":" + value
+        if isinstance(value, (list, tuple)):
+            return b"l" + b"".join(
+                TransferMixin._bencode(item) for item in value) + b"e"
+        if isinstance(value, dict):
+            items = []
+            for key in sorted(value, key=lambda k: k if isinstance(k, bytes)
+                              else str(k).encode("utf-8")):
+                kbytes = key if isinstance(key, bytes) else str(key).encode("utf-8")
+                items.append(TransferMixin._bencode(kbytes))
+                items.append(TransferMixin._bencode(value[key]))
+            return b"d" + b"".join(items) + b"e"
+        raise TypeError(f"bencode unsupported type {type(value).__name__}")
+
+    # ---------- 转种补服务器地址（v0.9.98 根因修复） ----------
+    # 实机查证（2026-12-01）：qB 5.x 的 BT_backup .torrent 顶层
+    # 只有 comment/created by/creation date/info， announce 一个
+    # 都没有（现存 35 颗颗颗如此，含站点工具制作的种子）；服务器
+    # 地址只活在 qB 会话与同目录 .fastresume 里。照文件原样转种
+    # 必然丢地址，TR 里的私有种子又不能走 DHT，于是永远 0 连接。
+    @staticmethod
+    def _torrent_file_trackers(content):
+        """种子字节里自带的服务器地址（announce + announce-list
+        摊平去重）；字节根本不像种子字典时返回 None（与「解析
+        成功但一个地址都没有」的 [] 严格区分）。"""
+        try:
+            root, _end = TransferMixin._bdecode(content)
+        except Exception:
+            return None
+        if not isinstance(root, dict):
+            return None
+        urls = []
+
+        def _add(raw):
+            if isinstance(raw, bytes) and raw:
+                text = raw.decode("utf-8", "replace")
+                if text not in urls:
+                    urls.append(text)
+
+        _add(root.get(b"announce"))
+        tiers = root.get(b"announce-list")
+        if isinstance(tiers, list):
+            for tier in tiers:
+                if isinstance(tier, list):
+                    for raw in tier:
+                        _add(raw)
+                else:
+                    _add(tier)
+        return urls
+
+    def _fastresume_trackers(self, thash):
+        """同目录 <hash>.fastresume 里的服务器地址（第二来源）。
+
+        qB 会话取不到地址时兜底：fastresume 与 .torrent 同在
+        BT_backup 目录，trackers 字段是分层列表（层内为 URL
+        列表），按层序摊平去重。文件缺失、解析失败、无该字段
+        或全为空都视为无来源，返回 []。"""
+        try:
+            path = None
+            for fn in os.listdir(self._bt_backup):
+                if fn.lower() == f"{thash}.fastresume".lower():
+                    path = os.path.join(self._bt_backup, fn)
+                    break
+            if not path:
+                return []
+            root, _end = TransferMixin._bdecode(Path(path).read_bytes())
+        except Exception:
+            return []
+        if not isinstance(root, dict):
+            return []
+        tiers = root.get(b"trackers")
+        urls = []
+
+        def _add(raw):
+            if isinstance(raw, bytes) and raw:
+                text = raw.decode("utf-8", "replace")
+                if text not in urls:
+                    urls.append(text)
+
+        if isinstance(tiers, list):
+            for tier in tiers:
+                if isinstance(tier, list):
+                    for raw in tier:
+                        _add(raw)
+                else:
+                    _add(tier)
+        return filter_tracker_urls(urls)
+
+    @staticmethod
+    def _inject_trackers(content, urls):
+        """把 announce/announce-list 注入种子字节顶层。
+
+        逐条复制原有顶层条目的原始字节、新条目按 bencode 键序
+        插入——info 字典的字节一字不动，种子哈希不变。原文件
+        已带任一 announce 键、或字节不合规时原样返回。
+        """
+        if not urls:
+            return content
+        try:
+            if not isinstance(content, (bytes, bytearray)) \
+                    or not content.startswith(b"d"):
+                return content
+            content = bytes(content)
+            entries = []
+            i = 1
+            while i < len(content) and content[i:i + 1] != b"e":
+                start = i
+                key, i = TransferMixin._bdecode(content, i)
+                if not isinstance(key, bytes):
+                    return content
+                _value, i = TransferMixin._bdecode(content, i)
+                entries.append((key, content[start:i]))
+            if content[i:] != b"e":
+                return content
+        except Exception:
+            return content
+        keys = {key for key, _span in entries}
+        if b"announce" in keys or b"announce-list" in keys:
+            return content
+        fresh = [
+            (b"announce", TransferMixin._bencode(b"announce")
+             + TransferMixin._bencode(urls[0])),
+            (b"announce-list", TransferMixin._bencode(b"announce-list")
+             + TransferMixin._bencode([[url] for url in urls])),
+        ]
+        merged = sorted(entries + fresh, key=lambda item: item[0])
+        return b"d" + b"".join(span for _key, span in merged) + b"e"
 
     @staticmethod
     def _relative_file_name(name):
@@ -268,6 +407,47 @@ class TransferMixin:
         self._audit("transfer_blocked", title,
                     f"种子文件实况 {present}/{total} 完整，reason={reason}，hash={thash[:12]}")
 
+    def _prepare_transfer_content(self, qb_name, qb_inst, thash, content,
+                                  title=None):
+        """转种加 TR 前的最后一道加工（主流程防线，v0.9.98）：
+        种子文件自带服务器地址就原样用；不带时依次从 qB 会话、
+        同目录 .fastresume 取回地址注入字节再转。三个来源全空
+        则返回 None——调用方本轮不转这颗、留待下轮（学 IYUU
+        的失败政策，feng 2026-12-01 拍板）：绝不让无地址的
+        私有种子进 TR，进去就是 0 连接的死种。"""
+        existing = self._torrent_file_trackers(content)
+        if existing is None:
+            return content
+        if existing:
+            return content
+        urls = self._get_torrent_trackers(qb_name, qb_inst, thash)
+        source = "qB 会话"
+        if not urls:
+            urls = self._fastresume_trackers(thash)
+            source = "fastresume"
+        if urls:
+            injected = self._inject_trackers(content, urls)
+            if injected != content and self._torrent_file_trackers(injected):
+                logger.info(
+                    f"浣熊 转种补服务器地址 {title or thash[:12]}："
+                    f"种子文件无 announce，已从{source}补入 {len(urls)} 个")
+                self._audit("transfer_tracker_injected", title or thash,
+                            f"种子文件无 announce，从{source}补入 "
+                            f"{len(urls)} 个服务器地址，hash={thash[:12]}")
+                return injected
+            logger.warning(
+                f"浣熊 转种 {title or thash[:12]}：已从{source}取到 "
+                f"{len(urls)} 个服务器地址但注入种子字节失败，"
+                f"按无来源处理，hash={thash[:12]}")
+        logger.warning(
+            f"浣熊 转种 {title or thash[:12]}：种子文件无服务器地址，"
+            f"qB 会话与 .fastresume 都取不到，本轮不转、留待下轮，"
+            f"hash={thash[:12]}")
+        self._audit("transfer_tracker_missing", title or thash,
+                    f"种子文件无 announce，qB 会话与 .fastresume 均无"
+                    f"可用服务器地址，本轮不转，hash={thash[:12]}")
+        return None
+
     @_serialized_state
     def _scan_transfers(self):
         if not self._enabled or self._state_conflict or not self._task_current():
@@ -289,7 +469,8 @@ class TransferMixin:
         blocked = self._state["transfer_blocked"]
         transfer_ops = self._state.setdefault("transfer_ops", {})
         changed = False
-        skip = {"in_tr": 0, "pending": 0, "low_prog": 0, "no_file": 0, "blocked": 0}
+        skip = {"in_tr": 0, "pending": 0, "low_prog": 0, "no_file": 0,
+                "blocked": 0, "no_tracker": 0}
         started = blocked_now = 0
         started_titles = []
         for torrent in qb_list:
@@ -350,6 +531,13 @@ class TransferMixin:
                                 f"预检状态 {status} {present}/{total}；阻断转种")
                     continue
                 if not self._side_effects_allowed():
+                    continue
+                content = self._prepare_transfer_content(
+                    _qn, qb_inst, thash, content, title)
+                if content is None:
+                    # 三个来源都没有服务器地址：本轮不转，不建
+                    # 待定账、不计已转，留在 qB 下轮扫描重试。
+                    skip["no_tracker"] += 1
                     continue
                 intent = {"phase": "tr_add_intent", "ts": time.time(),
                           "title": title, "save_path": save_path,
@@ -477,11 +665,23 @@ class TransferMixin:
             return
         if status != "ok" or not total or not self._side_effects_allowed():
             return
+        attempts_before = int(op.get("add_attempts", 0))
         op.update(phase="tr_add_intent", ts=now, add_requested_at=now,
-                  add_attempts=int(op.get("add_attempts", 0)) + 1, add_absent_reads=0,
+                  add_attempts=attempts_before + 1, add_absent_reads=0,
                   retry_at=now + 300 * int(op.get("add_attempts", 1)),
                   save_path=self._tget(qb_torrent, "save_path", "download_dir"))
         if not self._save_state():
+            return
+        content = self._prepare_transfer_content(
+            None, qb_inst, thash, content, op.get("title"))
+        if content is None:
+            # 三个来源都没有服务器地址：保持待定，不消耗加种
+            # 重试次数、不转 needs_review，留待后续轮次再试。
+            op["phase"] = "tr_add_unknown"
+            op["add_attempts"] = attempts_before
+            op["retry_at"] = now + 300
+            op["last_error"] = "无可用服务器地址，本轮未重试加种"
+            self._save_state()
             return
         try:
             self._tr_add(tr_inst, content, op["save_path"])
@@ -628,7 +828,6 @@ class TransferMixin:
         if changed:
             self._save_state()
 
-
     # ============================================================
     # 死种清道夫
     # ============================================================
@@ -654,6 +853,12 @@ class TransferMixin:
 
     def _add_torrent_checked(self, inst, content: bytes, save_path: str):
         return self._gateway().add_torrent_checked(inst, content, save_path)
+
+    def _get_torrent_trackers(self, name, inst, thash):
+        """qB/TR 会话里某个种子的真实服务器地址；接口不可用
+        或失败返回 None（未知），会话明确回答但无真实地址时
+        返回空列表。"""
+        return self._gateway().get_torrent_trackers(name, inst, thash)
 
     def _downloader_server(self, name, inst):
         return self._gateway().downloader_server(name, inst)

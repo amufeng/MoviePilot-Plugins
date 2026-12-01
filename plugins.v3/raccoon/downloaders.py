@@ -61,6 +61,27 @@ def query_torrents(instance):
         return False, []
 
 
+_TRACKER_SCHEMES = ("http://", "https://", "udp://")
+
+
+def filter_tracker_urls(urls):
+    """Keep only real announce URLs from a client tracker list.
+
+    qB's tracker list also carries pseudo entries for DHT / PeX /
+    LSD whose "url" is a literal label such as ``** [DHT] **``;
+    those must never be written into a .torrent file or another
+    client. Returns the deduplicated real URLs in original order.
+    """
+    out = []
+    for url in urls or []:
+        if not isinstance(url, str):
+            continue
+        url = url.strip()
+        if url and url.lower().startswith(_TRACKER_SCHEMES) and url not in out:
+            out.append(url)
+    return out
+
+
 class DownloaderGateway:
     """qB/TR client acquisition and call dispatch for one plugin
     instance. Stateless apart from the owner reference: the
@@ -157,6 +178,60 @@ class DownloaderGateway:
         if result is False or (isinstance(result, dict) and result.get("success") is False):
             raise RuntimeError("Transmission 拒绝添加种子")
         return result
+
+    # ---- 种子服务器（tracker）地址读取 ----
+    # 根因（v0.9.98 实机查证）：qB 5.x 写在 BT_backup 里的 .torrent
+    # 文件顶层只有 comment/created by/creation date/info，没有
+    # announce——服务器地址只活在 qB 会话与 fastresume 里。MP 两个
+    # 下载器模块都提供 get_trackers（qbittorrent.py /
+    # transmission.py 同名同义），这里收口调用；只读不写——
+    # 地址在转种加 TR 前注入种子字节，不事后改客户端里的种子。
+    def _tracker_server(self, name, inst):
+        """Resolve an object exposing get_trackers: the instance
+        itself first (MP hands out the raw server objects), then
+        the recheck-capable server, then the module's
+        get_instance fallback."""
+        if inst is None:
+            return None
+
+        def _exposes(obj):
+            return obj is not None and \
+                callable(getattr(obj, "get_trackers", None))
+
+        if _exposes(inst):
+            return inst
+        server = self.downloader_server(name, inst)
+        if server is not inst and _exposes(server):
+            return server
+        try:
+            srv = inst.get_instance(name)
+        except Exception:
+            srv = None
+        if srv is not inst and _exposes(srv):
+            return srv
+        return None
+
+    def get_torrent_trackers(self, name, inst, thash):
+        """Real announce URLs for one torrent from the client
+        session, pseudo entries (DHT/PeX/LSD labels) filtered out.
+
+        Returns a list (possibly empty) when the session answered,
+        or None when the interface is unavailable or the call
+        failed — callers must read None as "unknown", never as
+        "this torrent has no trackers".
+        """
+        server = self._tracker_server(name, inst)
+        getter = getattr(server, "get_trackers", None) if server is not None else None
+        if not callable(getter):
+            return None
+        try:
+            urls = getter(thash)
+        except Exception as e:
+            logger.error(f"浣熊 读取种子服务器地址失败 {thash}: {e!r}")
+            return None
+        if urls is None or not isinstance(urls, (list, tuple)):
+            return None
+        return filter_tracker_urls(urls)
 
     def downloader_server(self, name, inst):
         """拿到带 recheck_torrents 的 server 对象（qB/TR 通用），失败返回 None。
