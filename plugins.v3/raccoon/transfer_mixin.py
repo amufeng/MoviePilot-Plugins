@@ -51,7 +51,16 @@ class TransferMixin:
     # 教训（2026-11-24《仙逆》）：qB 的进度是缓存值、从不复检，文件被移走仍报 100%；
     # 转种前必须按种子清单逐个核对磁盘文件（存在且大小一致），不过关绝不往 TR 里加。
     @staticmethod
-    def _bdecode(data: bytes, i: int = 0):
+    def _bdecode(data: bytes, i: int = 0, depth: int = 0):
+        # Depth and length guards (review P1-7): a crafted .torrent
+        # can nest lists/dicts thousands of levels deep and blow
+        # the recursion limit, or declare a negative string length
+        # and slice the parser out of sync. Both fail as ValueError,
+        # the same failure shape as the parser's other malformed
+        # input (int()/index() errors), so callers see no new
+        # exception type.
+        if depth > 64:
+            raise ValueError("bdecode nesting too deep")
         c = data[i:i + 1]
         if c == b"i":
             j = data.index(b"e", i)
@@ -59,18 +68,20 @@ class TransferMixin:
         if c == b"l":
             out, i = [], i + 1
             while data[i:i + 1] != b"e":
-                v, i = TransferMixin._bdecode(data, i)
+                v, i = TransferMixin._bdecode(data, i, depth + 1)
                 out.append(v)
             return out, i + 1
         if c == b"d":
             out, i = {}, i + 1
             while data[i:i + 1] != b"e":
-                k, i = TransferMixin._bdecode(data, i)
-                v, i = TransferMixin._bdecode(data, i)
+                k, i = TransferMixin._bdecode(data, i, depth + 1)
+                v, i = TransferMixin._bdecode(data, i, depth + 1)
                 out[k] = v
             return out, i + 1
         j = data.index(b":", i)
         n = int(data[i:j])
+        if n < 0:
+            raise ValueError("bdecode negative string length")
         return data[j + 1:j + 1 + n], j + 1 + n
 
     @staticmethod

@@ -581,7 +581,9 @@ class UIMixin:
                 col([{"component": "VSelect",
                       "props": {"model": "adult_directory", "label": "成人目录",
                                 "items": adult_dir_items}}], md=4)),
-            # 转种：开关与转种时机同行。
+            # 转种：开关、转种时机与 qB 种子备份目录同行（目录
+            # 可配是审查 P1-3：其他部署 qB 的 BT_backup 不在容器
+            # 根目录时，转种要能指到实际路径）。
             title("转种"),
             row(col([sw("transfer_enabled", "自动转种")], md=3),
                 col([sw("transfer_run_once", "立即转种一次")], md=3),
@@ -591,7 +593,8 @@ class UIMixin:
                                     {"title": "立即转移（随时）", "value": "now"},
                                     {"title": "每天一次", "value": "daily"},
                                     {"title": "每周一", "value": "weekly"},
-                                ]}}], md=6)),
+                                ]}}], md=3),
+                col([tf("bt_backup_path", "qB 种子备份目录")], md=3)),
             # 删片联动与清死种：三个联动开关与联动等待同行。
             title("删片联动"),
             row(col([sw("sync_delete_enabled", "删片联动")], md=3),
@@ -645,7 +648,11 @@ class UIMixin:
                   "主账号填 JavDB 账号和密码；备用账号一行一个，"
                   "点『＋ 添加账号』往下加行（重新打开设置页后填写），"
                   "每行右边有删除按钮。备用账号可以留空不用。"
-                  "轮巡顺序：主账号第一，备用账号按行往下。"),
+                  "轮巡顺序：主账号第一，备用账号按行往下。"
+                  "「qB 种子备份目录」是 qBittorrent 存放种子文件的"
+                  "BT_backup 目录，转种时去那里取种子文件，"
+                  "默认 /BT_backup；qB 的实际目录与默认不一致时，"
+                  "改成实际路径。"),
             alert("warning", "账号密码隐私（特别提醒）",
                   "账号和密码明文保存在 MP 的插件配置里，"
                   "能打开 MP 设置页或数据库的人都能看到，"
@@ -666,6 +673,7 @@ class UIMixin:
             "approve_deletes_once": False, "approve_confirmation": "",
             "reject_deletes_once": False, "reject_confirmation": "",
             "transfer_mode": "now", "transfer_run_once": False,
+            "bt_backup_path": "/BT_backup",
             "video_directory": "", "music_directory": "",
             "music_enabled": False,
             "adult_directory": "",

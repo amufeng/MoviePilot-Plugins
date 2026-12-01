@@ -124,9 +124,9 @@ def detect_faces(data, conf_threshold=0.7):
         import numpy as np
         from PIL import Image
 
-        if Image.MAX_IMAGE_PIXELS is None \
-                or Image.MAX_IMAGE_PIXELS > _MAX_IMAGE_PIXELS:
-            Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
+        # Pixel budget enforced by the local header check below
+        # only — never by writing PIL's process-global
+        # MAX_IMAGE_PIXELS (review P1-7).
         with Image.open(io.BytesIO(data)) as image:
             width, height = image.size
             if width * height > _MAX_IMAGE_PIXELS:

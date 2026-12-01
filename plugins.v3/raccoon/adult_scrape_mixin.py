@@ -16,7 +16,7 @@ from .adult import (adult_code_of, atomic_write_bytes, fallback_meta_from_name,
                     serialize_nfo)
 from .common import (FALLBACK_RETRY_SECONDS, PLOT_RETRY_DELAYS, _PREFETCH_UNSET,
                      _pass_serialized,
-                     _serialized_state, logger)
+                     _serialized_state, _state_guard, logger)
 from .javdb import (JavDBClient, JavDBError, JavDBNetworkError, JavDBOutcomeKind,
                     JavDBProtocolError, JavDBRateLimitError,
                     pick_actor_avatar, pick_actor_id)
@@ -257,30 +257,35 @@ class AdultScrapeMixin:
         """Lookup a JavDB number; return metadata, None only for valid not-found."""
         client = self._adult_direct_client()
         if client is None:
-            self._state.pop("adult_api_token", None)
-            self._state.pop("adult_scrape_global_retry_at", None)
+            with _state_guard(self):
+                self._state.pop("adult_api_token", None)
+                self._state.pop("adult_scrape_global_retry_at", None)
             return None
         user = getattr(self, "_adult_current_user", None)
         self._adult_api_gate(user)
         # A legacy bearer token must never survive credential removal or a new login.
-        self._state.pop("adult_api_token", None)
+        with _state_guard(self):
+            self._state.pop("adult_api_token", None)
         # 令牌复用 javdb.py 的指纹缓存（第三方审查 重-2）：不再每部
         # 片强制清缓存重登——那是最像异常客户端的流量形状；令牌
         # 失效由指纹变化与 AuthError 时的强制重登处理。
         result = client.search(code)
-        uuids = self._state.setdefault("adult_device_uuids", {})
-        if user:
-            uuids[user] = client.device_uuid
-        hosts = self._state.setdefault("adult_api_hosts", {})
-        if user:
-            hosts[user] = [client._cached_host, client._cached_host_at]
-        if user and user == str(getattr(self, "_adult_javdb_user", "") or ""):
-            # The primary account keeps the legacy single-account
-            # state keys, so older state readers stay valid.
-            self._state["adult_device_uuid"] = client.device_uuid
-            self._state["adult_api_host"] = client._cached_host
-            self._state["adult_api_host_ts"] = client._cached_host_at
-        self._state.pop("adult_api_token", None)
+        # 搜索回来的设备/主机戳是一组相关写，一次锁内写完
+        # （审查 P0-1）；搜索本身在锁外。
+        with _state_guard(self):
+            uuids = self._state.setdefault("adult_device_uuids", {})
+            if user:
+                uuids[user] = client.device_uuid
+            hosts = self._state.setdefault("adult_api_hosts", {})
+            if user:
+                hosts[user] = [client._cached_host, client._cached_host_at]
+            if user and user == str(getattr(self, "_adult_javdb_user", "") or ""):
+                # The primary account keeps the legacy single-account
+                # state keys, so older state readers stay valid.
+                self._state["adult_device_uuid"] = client.device_uuid
+                self._state["adult_api_host"] = client._cached_host
+                self._state["adult_api_host_ts"] = client._cached_host_at
+            self._state.pop("adult_api_token", None)
         self._save_state()
         return result.metadata if result.kind is JavDBOutcomeKind.FOUND else None
 
@@ -505,8 +510,13 @@ class AdultScrapeMixin:
         except (SafetyError, MetadataError, OSError) as exc:
             raise SafetyError("成人元数据目录无法安全校验") from exc
         stems = self._adult_effective_stems(lib_dir, stems_override)
+        # 封面去重（审查 P1-1）：整理闸门在本轮已预置过封面时，
+        # meta 带 _cover_done 标记，这里不再把同一张封面拉第二
+        # 遍、海报管线跑第二遍；标记缺席（预置失败或非整理路径）
+        # 时照常走完整管线。poster_source 已由预置时写入 meta。
+        cover_done = bool(meta.pop("_cover_done", False))
         cover = None
-        if meta.get("cover"):
+        if meta.get("cover") and not cover_done:
             cover = self._adult_fetch_cover(meta["cover"])
         if cover and stems:
             meta["poster_source"] = self._adult_place_cover_images(
@@ -756,12 +766,13 @@ class AdultScrapeMixin:
                 self._audit("adult_plot_filled", name,
                             f"番号 {code}，简介已补上")
                 return "ok"
-        retry = entry.setdefault("plot_retry", {"count": 0})
-        retry["count"] = int(retry.get("count", 0)) + 1
-        if status == "unavailable" or retry["count"] >= len(PLOT_RETRY_DELAYS):
-            entry.pop("plot_retry", None)
-        else:
-            retry["retry_at"] = time.time() + PLOT_RETRY_DELAYS[retry["count"]]
+        with _state_guard(self):
+            retry = entry.setdefault("plot_retry", {"count": 0})
+            retry["count"] = int(retry.get("count", 0)) + 1
+            if status == "unavailable" or retry["count"] >= len(PLOT_RETRY_DELAYS):
+                entry.pop("plot_retry", None)
+            else:
+                retry["retry_at"] = time.time() + PLOT_RETRY_DELAYS[retry["count"]]
         return "retry"
 
     # --- Per-account pass accounting (v0.9.86 rotation) ---
@@ -779,60 +790,74 @@ class AdultScrapeMixin:
         the spacing holds across passes and restarts. Different
         accounts space independently — that independence is the
         rotation speedup."""
-        last_by = self._state.setdefault("adult_scrape_last_title_by", {})
-        last = float(last_by.get(user, 0) or 0)
-        if not last and user == str(
-                getattr(self, "_adult_javdb_user", "") or ""):
-            # The primary account inherits the pre-rotation
-            # single-lane stamp, so an upgrade does not open with
-            # a burst on the account that was scraping alone.
-            last = float(self._state.get("adult_scrape_last_title_at", 0)
-                         or 0)
+        # 读槽与回写槽各进一次状态锁（审查 P0-1），中间的等待
+        # 睡眠留在锁外——把 20 秒睡进锁里正是 重-1 要拆掉的形状。
+        primary = user == str(getattr(self, "_adult_javdb_user", "") or "")
+        with _state_guard(self):
+            last_by = self._state.setdefault("adult_scrape_last_title_by", {})
+            last = float(last_by.get(user, 0) or 0)
+            if not last and primary:
+                # The primary account inherits the pre-rotation
+                # single-lane stamp, so an upgrade does not open with
+                # a burst on the account that was scraping alone.
+                last = float(self._state.get("adult_scrape_last_title_at", 0)
+                             or 0)
         wait = self._ADULT_TITLE_MIN_INTERVAL - (time.time() - last)
         if wait > 0:
             time.sleep(wait)
-        last_by[user] = time.time()
-        if user == str(getattr(self, "_adult_javdb_user", "") or ""):
-            self._state["adult_scrape_last_title_at"] = last_by[user]
+        with _state_guard(self):
+            last_by = self._state.setdefault("adult_scrape_last_title_by", {})
+            last_by[user] = time.time()
+            if primary:
+                self._state["adult_scrape_last_title_at"] = last_by[user]
 
     def _adult_note_scrape_success(self, user):
-        fails = self._state.setdefault("adult_scrape_consec_by", {})
-        fails[user] = 0
-        if user == str(getattr(self, "_adult_javdb_user", "") or ""):
-            self._state["adult_scrape_consec_fail"] = 0
+        with _state_guard(self):
+            fails = self._state.setdefault("adult_scrape_consec_by", {})
+            fails[user] = 0
+            if user == str(getattr(self, "_adult_javdb_user", "") or ""):
+                self._state["adult_scrape_consec_fail"] = 0
 
     def _adult_note_scrape_failure(self, user):
         """Record one consecutive failure for an account; when it
         reaches the breaker threshold, cool that account alone
         for _ADULT_BREAKER_COOLDOWN and notify once."""
-        fails = self._state.setdefault("adult_scrape_consec_by", {})
-        count = int(fails.get(user, 0) or 0) + 1
-        fails[user] = count
-        if user == str(getattr(self, "_adult_javdb_user", "") or ""):
-            self._state["adult_scrape_consec_fail"] = count
-        if count < self._ADULT_BREAKER_THRESHOLD:
-            return
-        cooldowns = self._state.setdefault("adult_scrape_cooldowns", {})
-        already = time.time() < float(cooldowns.get(user, 0) or 0)
-        cooldowns[user] = time.time() + self._ADULT_BREAKER_COOLDOWN
-        fails[user] = 0
-        if user == str(getattr(self, "_adult_javdb_user", "") or ""):
-            self._state["adult_scrape_consec_fail"] = 0
-        if not already:
-            pool = self._adult_pool()
-            others = [name for name, _pw in pool
-                      if name != user and not self._adult_user_cooled(name)]
-            if others:
-                self._notify(
-                    "浣熊 · JavDB 账号冷却",
-                    f"账号 {user} 连续 {self._ADULT_BREAKER_THRESHOLD} 部"
-                    "刮削失败（多为 JavDB 限流），该账号冷却 2 小时；"
-                    "其余账号继续轮巡刮削。")
-            else:
-                self._notify(
-                    "浣熊 · JavDB 刮削已暂停",
-                    f"全部账号都在冷却（最后失败的是 {user}），"
-                    "刮削暂停，冷却结束自动恢复。")
+        # 计数与冷却戳在状态锁内一次写完（审查 P0-1）；通知是
+        # 外部调用，留在锁外发。
+        notify_mode = None
+        with _state_guard(self):
+            fails = self._state.setdefault("adult_scrape_consec_by", {})
+            count = int(fails.get(user, 0) or 0) + 1
+            fails[user] = count
+            primary = user == str(
+                getattr(self, "_adult_javdb_user", "") or "")
+            if primary:
+                self._state["adult_scrape_consec_fail"] = count
+            if count >= self._ADULT_BREAKER_THRESHOLD:
+                cooldowns = self._state.setdefault(
+                    "adult_scrape_cooldowns", {})
+                already = time.time() < float(cooldowns.get(user, 0) or 0)
+                cooldowns[user] = time.time() + self._ADULT_BREAKER_COOLDOWN
+                fails[user] = 0
+                if primary:
+                    self._state["adult_scrape_consec_fail"] = 0
+                if not already:
+                    pool = self._adult_pool()
+                    others = [name for name, _pw in pool
+                              if name != user
+                              and not self._adult_user_cooled(name)]
+                    notify_mode = "others" if others else "all"
+        if notify_mode == "others":
+            self._notify(
+                "浣熊 · JavDB 账号冷却",
+                f"账号 {user} 连续 {self._ADULT_BREAKER_THRESHOLD} 部"
+                "刮削失败（多为 JavDB 限流），该账号冷却 2 小时；"
+                "其余账号继续轮巡刮削。")
+        elif notify_mode == "all":
+            self._notify(
+                "浣熊 · JavDB 刮削已暂停",
+                f"全部账号都在冷却（最后失败的是 {user}），"
+                "刮削暂停，冷却结束自动恢复。")
 
     @_pass_serialized("_adult_pass_lock")
     def _adult_scrape_pass(self, limit=3):
@@ -879,7 +904,8 @@ class AdultScrapeMixin:
                     except Exception as exc:
                         retry = (done.get(name) or {}).get("plot_retry")
                         if retry is not None:
-                            retry["retry_at"] = time.time() + 3600
+                            with _state_guard(self):
+                                retry["retry_at"] = time.time() + 3600
                         logger.warning(f"浣熊 成人简介重试失败 {name}: {type(exc).__name__}")
                     processed += 1
                     self._save_state()
@@ -905,7 +931,8 @@ class AdultScrapeMixin:
                     fail["count"] = min(int(fail.get("count", 0)) + 1, 12)
                     fail["reason"] = "JavDB 限流"
                     fail["retry_at"] = retry_at
-                    self._state["adult_scrape_global_retry_at"] = retry_at
+                    with _state_guard(self):
+                        self._state["adult_scrape_global_retry_at"] = retry_at
                     self._notify("浣熊 · JavDB 限流", f"JavDB 请求受限，将在约 {int(retry_after)} 秒后重试。")
                     processed += 1
                     self._save_state()
@@ -931,7 +958,8 @@ class AdultScrapeMixin:
                 logger.info(f"浣熊 成人刮削处理 {processed} 部")
         finally:
             self._adult_scrape_busy = False
-            self._state["adult_last_scrape"] = time.time()
+            with _state_guard(self):
+                self._state["adult_last_scrape"] = time.time()
             self._save_state()
 
     def _adult_scrape_job_entry(self):

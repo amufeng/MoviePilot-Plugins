@@ -702,6 +702,7 @@ class LinkageMixin:
     def _cleanup_empty_dirs(self, file_path: str):
         cleanup_empty_dirs(file_path, [self._library_root, self._download_root])
 
+    @_serialized_state
     def _process_tail_cleanup_pending(self):
         pending = self._state.get("tail_cleanup_pending", {})
         adult_pending = self._state.get("adult_tail_cleanup_pending", {})

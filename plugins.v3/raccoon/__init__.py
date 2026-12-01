@@ -89,7 +89,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊"
     plugin_desc = "qBit 转移TR 做种、删片删歌腾空间、清死种、成人刮削入库，一手包办。适配飞牛影视。"
     plugin_icon = "raccoon.png"
-    plugin_version = "0.9.94"
+    plugin_version = "0.9.95"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoon_"
@@ -289,6 +289,14 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             self.stop_service()
         self._state_lock = old_lock or threading.RLock()
         self._lock = self._state_lock
+        # 子系统 pass 锁在初始化时预建（审查 P0-1）：_pass_serialized
+        # 的懒建原本是 check-then-act，两个线程同轮首次触发可能
+        # 各建一把、各持一把，「串行」落空。重初始化时沿用旧锁，
+        # 与 _state_lock 同规矩。
+        self._adult_pass_lock = \
+            getattr(self, "_adult_pass_lock", None) or threading.RLock()
+        self._music_pass_lock = \
+            getattr(self, "_music_pass_lock", None) or threading.RLock()
         with self._state_lock:
             self._generation = getattr(self, "_generation", 0) + 1
             self._stopping = False
@@ -315,6 +323,11 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 self._delete_delay_minutes = 60
             _tm = str(config.get("transfer_mode") or "now")
             self._transfer_mode = _tm if _tm in ("now", "daily", "weekly") else "now"
+            # qB 的 BT_backup 目录可配（审查 P1-3）：默认 /BT_backup
+            # 是作者本机布局，其他部署 qB 的种子目录不在这里时，
+            # 在设置页改成实际路径；留空回默认。
+            self._bt_backup = str(
+                config.get("bt_backup_path") or "").strip() or "/BT_backup"
             self._transfer_run_once = bool(config.get("transfer_run_once", False))
             self._approve_once = bool(config.get("approve_deletes_once", False))
             self._approve_confirmation = str(config.get("approve_confirmation") or "").strip()
@@ -676,20 +689,39 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         self._adult_client = None
         self._adult_current_user = None
 
+    def _adult_store_account_rows(self, config, rows):
+        """Write rotation rows back as flat keys ONLY and persist
+        (review P1-4). _adult_account_rows prefers a stored
+        adult_javdb_accounts list over the flat keys, so a config
+        still carrying that legacy key (pre-v0.9.86 shape) made
+        the add/remove buttons write flat keys nobody ever read
+        back — the row change silently vanished. Normalizing
+        through _adult_account_rows on the way in and dropping
+        the legacy key on the way out keeps exactly one shape:
+        what the buttons write is what the pool reads."""
+        config.pop("adult_javdb_accounts", None)
+        index = 0
+        while f"adult_acc_user_{index}" in config:
+            if index >= len(rows):
+                config.pop(f"adult_acc_user_{index}", None)
+                config.pop(f"adult_acc_pass_{index}", None)
+            index += 1
+        for pos, (user, password) in enumerate(rows):
+            config[f"adult_acc_user_{pos}"] = user
+            config[f"adult_acc_pass_{pos}"] = password
+        self._adult_rewrite_account_rows(config)
+
     def api_account_add(self, **kwargs):
         """Settings-page ＋ button: append one blank extra-account
         row to the saved config. The settings form renders one
         row per adult_acc_user_<i> key, so the new row appears
         when the settings page is reopened."""
         config = dict(self.get_config() or {})
-        index = 0
-        while f"adult_acc_user_{index}" in config:
-            index += 1
-            if index > 50:
-                return {"success": False, "message": "账号行数已达上限"}
-        config[f"adult_acc_user_{index}"] = ""
-        config[f"adult_acc_pass_{index}"] = ""
-        self._adult_rewrite_account_rows(config)
+        rows = list(self._adult_account_rows(config))
+        if len(rows) > 50:
+            return {"success": False, "message": "账号行数已达上限"}
+        rows.append(("", ""))
+        self._adult_store_account_rows(config, rows)
         return {"success": True,
                 "message": "已添加一行空白账号，重新打开设置即可填写"}
 
@@ -702,23 +734,11 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         except (TypeError, ValueError):
             return {"success": False, "message": "行号无效"}
         config = dict(self.get_config() or {})
-        rows = []
-        cursor = 0
-        while f"adult_acc_user_{cursor}" in config:
-            rows.append((config.get(f"adult_acc_user_{cursor}") or "",
-                         config.get(f"adult_acc_pass_{cursor}") or ""))
-            cursor += 1
+        rows = list(self._adult_account_rows(config))
         if index < 0 or index >= len(rows):
             return {"success": False, "message": "行号超出范围"}
         rows.pop(index)
-        for pos in range(cursor):
-            key_u, key_p = f"adult_acc_user_{pos}", f"adult_acc_pass_{pos}"
-            if pos < len(rows):
-                config[key_u], config[key_p] = rows[pos]
-            else:
-                config.pop(key_u, None)
-                config.pop(key_p, None)
-        self._adult_rewrite_account_rows(config)
+        self._adult_store_account_rows(config, rows)
         return {"success": True, "message": "已删除该行账号"}
 
     def api_self_check(self, **kwargs):
@@ -740,6 +760,19 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         if getattr(self, "_adult_enabled", False) \
                 and not getattr(self, "_adult_ready", False):
             problems.append("成人整理未就绪")
+        # qB 种子备份目录可读性（审查 P1-3）：转种要去这个目录
+        # 取 .torrent 文件，目录不可读时转种会静默跳过。只在
+        # init_plugin 已把配置落到实例上时才判问题——裸实例
+        # （单元测试）没有配置可校验。
+        bt_backup = str(getattr(self, "_bt_backup", "") or "/BT_backup")
+        try:
+            bt_readable = os.path.isdir(bt_backup) \
+                and os.access(bt_backup, os.R_OK)
+        except Exception:
+            bt_readable = False
+        if getattr(self, "_transfer_enabled", False) and not bt_readable \
+                and "_bt_backup" in vars(self):
+            problems.append("qB 种子备份目录不可读，转种取不到种子文件")
         return {"success": True, "data": {
             "version": self.plugin_version,
             "enabled": bool(getattr(self, "_enabled", False)),
@@ -749,6 +782,8 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             "music_ready": bool(getattr(self, "_music_ready", False)),
             "adult_ready": bool(getattr(self, "_adult_ready", False)),
             "scrape_configured": bool(self._adult_scrape_configured()),
+            "bt_backup_path": bt_backup,
+            "bt_backup_readable": bool(bt_readable),
             "counts": {
                 "links": len(state.get("links", {})),
                 "music_album": len(state.get("music_album_map", {})),
@@ -828,15 +863,20 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 self._persisted_shard_digests[name] = None
         return merged
 
-    def _main_projection(self):
+    def _main_projection(self, shard_digests=None):
         """The main-row snapshot for the current in-memory state:
-        everything except the sharded ledgers, plus the manifest."""
+        everything except the sharded ledgers, plus the manifest.
+        During a commit the manifest digests come from the caller
+        (computed from the shard snapshots themselves, review
+        P0-1); standalone callers get live-state digests."""
         projection = {key: copy.deepcopy(value)
                       for key, value in self._state.items()
                       if key not in SHARD_KEYS}
-        projection["_shards"] = {
-            name: _digest_or_none(self._state.get(name))
-            for name in SHARD_KEYS}
+        if shard_digests is None:
+            shard_digests = {
+                name: _digest_or_none(self._state.get(name))
+                for name in SHARD_KEYS}
+        projection["_shards"] = dict(shard_digests)
         return projection
 
     def _save_state(self):
@@ -879,10 +919,27 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 # is only rewritten when its content changed; before
                 # overwriting one, verify the row still holds what
                 # we last persisted (external-modification guard).
+                # Snapshot BEFORE digest (review P0-1): each shard
+                # is deep-copied first and the digest is taken from
+                # the copy itself, never from the live dict. The old
+                # order (digest the live dict, then deepcopy) let a
+                # lock-free pass mutate a shard between the two
+                # steps, pairing a digest with different content —
+                # the next commit then mistook its own write for an
+                # external modification and froze into conflict
+                # mode. Deepcopy, digest and writes all happen
+                # under the state lock here, so a recorded digest
+                # always describes the exact value persisted; a
+                # mutation racing the deepcopy either lands inside
+                # the snapshot or stays in memory for the next
+                # commit — never in between.
+                shard_snaps = {}
                 shard_writes = {}
                 for name in SHARD_KEYS:
-                    current_digest = _digest_or_none(self._state.get(name))
-                    if current_digest == old_shard_digests.get(name):
+                    snap = copy.deepcopy(self._state.get(name))
+                    snap_digest = _digest_or_none(snap)
+                    shard_snaps[name] = snap_digest
+                    if snap_digest == old_shard_digests.get(name):
                         continue
                     stored_digest = _digest_or_none(
                         self.get_data(_shard_key(name)))
@@ -892,18 +949,14 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                             f"浣熊 检测到状态分片 {name} 被外部修改，"
                             "拒绝覆盖并暂停破坏性操作")
                         return False
-                    shard_writes[name] = (
-                        copy.deepcopy(self._state.get(name)), current_digest)
+                    shard_writes[name] = (snap, snap_digest)
                 for name, (snap, _digest) in shard_writes.items():
                     self.save_data(_shard_key(name), snap)
                 self._state["state_version"] = old_version + 1
-                snapshot = self._main_projection()
+                snapshot = self._main_projection(shard_digests=shard_snaps)
                 self.save_data(STATE_KEY, snapshot)
                 self._persisted_digest = _state_digest(snapshot)
-                new_digests = dict(old_shard_digests)
-                for name, (_snap, digest) in shard_writes.items():
-                    new_digests[name] = digest
-                self._persisted_shard_digests = new_digests
+                self._persisted_shard_digests = dict(shard_snaps)
                 return True
             except RuntimeError:
                 # 快照/摘要进行中字典被并发改动（重-1 的配套）：

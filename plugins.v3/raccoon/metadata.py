@@ -47,15 +47,16 @@ def _open_image(data):
     crafted cover from an untrusted image host can OOM the host
     process (review 2026-11-30 J-4). The declared size is checked
     before load() so oversized images are refused before the memory
-    is allocated; PIL's own bomb guard is tightened to match.
+    is allocated. The budget is enforced by that local check alone:
+    this module deliberately does NOT write PIL's process-global
+    MAX_IMAGE_PIXELS (review P1-7) — a plugin must not retune the
+    host process for every other consumer; a stricter host-side
+    setting still applies on top, as it always did.
     """
     import io
 
     from PIL import Image
 
-    if Image.MAX_IMAGE_PIXELS is None \
-            or Image.MAX_IMAGE_PIXELS > MAX_IMAGE_PIXELS:
-        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     image = Image.open(io.BytesIO(data))
     width, height = image.size
     if width * height > MAX_IMAGE_PIXELS:
@@ -171,7 +172,17 @@ def _open_tls_connection(address, host, connect_timeout, read_timeout):
 
     raw = socket.create_connection((address, 443), timeout=connect_timeout)
     context = ssl.create_default_context()
-    sock = context.wrap_socket(raw, server_hostname=host)
+    try:
+        sock = context.wrap_socket(raw, server_hostname=host)
+    except Exception:
+        # A failed handshake must not leak the raw socket (review
+        # P1-7): close it before the error propagates to the
+        # caller's per-address retry.
+        try:
+            raw.close()
+        except Exception:
+            pass
+        raise
     sock.settimeout(read_timeout)
     connection = http.client.HTTPSConnection(host, timeout=read_timeout)
     connection.sock = sock

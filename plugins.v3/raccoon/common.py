@@ -8,6 +8,7 @@ serializer and the logger without circular imports. Pure code
 motion — no behavior lives here beyond what these helpers always
 did.
 """
+import contextlib
 import hashlib
 import json
 import threading
@@ -48,6 +49,24 @@ def _serialized_state(method):
     return wrapper
 
 
+@contextlib.contextmanager
+def _state_guard(plugin):
+    """Hold the state lock around ONE small in-place state write
+    made from inside a long pass (review P0-1). The passes
+    deliberately run without the state lock (重-1), but their
+    single-assignment stamps and small bookkeeping blocks can
+    still be made atomic cheaply this way; anything structural
+    (whole-ledger rebuilds) stays lock-free and relies on the
+    commit taking its digest from its own snapshot. No-op when
+    the instance carries no lock (bare instances in tests)."""
+    lock = getattr(plugin, "_state_lock", None)
+    if lock is None:
+        yield
+        return
+    with lock:
+        yield
+
+
 def _pass_serialized(lock_attr):
     """Serialize one subsystem's long passes WITHOUT the global
     state lock (第三方审查 重-1): the scrape / organize / music
@@ -64,11 +83,20 @@ def _pass_serialized(lock_attr):
         def wrapper(self, *args, **kwargs):
             lock = getattr(self, lock_attr, None)
             if lock is None:
-                lock = threading.RLock()
-                try:
-                    setattr(self, lock_attr, lock)
-                except Exception:
-                    return method(self, *args, **kwargs)
+                # Lazy creation under a module guard (review
+                # P0-1): the bare getattr/setattr pair was
+                # check-then-act — two threads racing a first
+                # pass could each build a lock and hold different
+                # ones. init_plugin also pre-creates these locks;
+                # this is the backstop for bare instances.
+                with _PASS_LOCK_GUARD:
+                    lock = getattr(self, lock_attr, None)
+                    if lock is None:
+                        lock = threading.RLock()
+                        try:
+                            setattr(self, lock_attr, lock)
+                        except Exception:
+                            return method(self, *args, **kwargs)
             if not lock.acquire(blocking=False):
                 return None
             try:
@@ -77,6 +105,9 @@ def _pass_serialized(lock_attr):
                 lock.release()
         return wrapper
     return decorator
+
+
+_PASS_LOCK_GUARD = threading.Lock()
 
 
 def _state_digest(value):

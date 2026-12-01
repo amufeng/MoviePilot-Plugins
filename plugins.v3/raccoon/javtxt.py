@@ -88,7 +88,13 @@ def _norm_key(number):
 def _javtxt_variants(code):
     text = str(code or "").strip()
     compact = re.sub(r"[^0-9A-Za-z]", "", text)
-    digits = re.sub(r"\D", "", text)
+    # The trailing number is the compact form's digit SUFFIX only
+    # (review P1-5): collecting every digit in the code folded
+    # digits belonging to the prefix into the tail — FC2-PPV-1234567
+    # became FC2PPV-21234567 and 259LUXU-1234 became
+    # 259LUXU-2591234, a guaranteed-empty extra search each time.
+    tail = re.search(r"(\d+)$", compact)
+    digits = tail.group(1) if tail else ""
     prefix = re.sub(r"\d+$", "", compact)
     out = []
     for item in (text, compact, f"{prefix}-{digits}" if prefix and digits else ""):
@@ -146,13 +152,39 @@ def _parse_javtxt_detail(body):
     }
 
 
+def _spaced_fetch(fetch, url, sleeper, clock):
+    """One fetch under the shared politeness interval (review
+    P1-5). The slot is RESERVED under the lock — read the last
+    stamp, claim the earliest free start, stamp it — while the
+    sleep and the HTTP request run outside the lock, so parallel
+    lookups no longer queue behind each other's network I/O (the
+    old shape held the lock across every mirror request). The
+    completion stamp never moves backwards, keeping the interval
+    measured from the previous fetch's end, as before."""
+    with _lock:
+        now = clock()
+        start = max(now, _last_fetch_at[0] + JAVTXT_INTERVAL)
+        _last_fetch_at[0] = start
+        wait = start - now
+    if wait > 0:
+        sleeper(wait)
+    try:
+        return fetch(url)
+    finally:
+        with _lock:
+            finished = clock()
+            if finished > _last_fetch_at[0]:
+                _last_fetch_at[0] = finished
+
+
 def javtxt_lookup(code, fetch, sleeper=time.sleep, clock=time.monotonic):
     """Search javtxt by exact number and parse the detail page.
 
     Returns the service-shaped payload dict with status ok/miss/
-    error. Serialized through one lock with a politeness interval:
-    javtxt rate-limits aggressively, and a scrape pass may ask for
-    several numbers in a row.
+    error. Requests stay spaced by the politeness interval via
+    _spaced_fetch's slot reservation: javtxt rate-limits
+    aggressively, and a scrape pass may ask for several numbers
+    in a row.
     """
     result = {"found": False, "status": "error", "code": code,
               "title_zh": "", "title_jp": "", "plot_zh": "", "plot_jp": "",
@@ -162,69 +194,62 @@ def javtxt_lookup(code, fetch, sleeper=time.sleep, clock=time.monotonic):
     if not target:
         result["error"] = "code required"
         return result
-    with _lock:
-        clean_seen = False
-        detail_failed = False
-        last_error = ""
+    clean_seen = False
+    detail_failed = False
+    last_error = ""
 
-        def spaced_fetch(url):
-            wait = JAVTXT_INTERVAL - (clock() - _last_fetch_at[0])
-            if wait > 0:
-                sleeper(wait)
-            try:
-                return fetch(url)
-            finally:
-                _last_fetch_at[0] = clock()
+    def spaced_fetch(url):
+        return _spaced_fetch(fetch, url, sleeper, clock)
 
-        for host in JAVTXT_HOSTS:
-            hit = None
-            for variant in _javtxt_variants(code):
-                try:
-                    status, body = spaced_fetch(
-                        f"{host}/search?{urlencode({'type': 'id', 'q': variant})}")
-                except Exception as exc:
-                    last_error = f"search fetch failed: {exc}"[:200]
-                    continue
-                if _is_block_page(status, body):
-                    last_error = f"blocked page (HTTP {status})"
-                    break  # this host is blocked; try the next mirror
-                if status != 200:
-                    last_error = f"search HTTP {status}"
-                    continue
-                clean_seen = True
-                for card in _parse_javtxt_search(body):
-                    if _norm_key(card["number"]) == target:
-                        hit = card
-                        break
-                if hit:
-                    break
-            if not hit:
-                if clean_seen:
-                    break  # clean pages were read and no variant hit: a
-                           # genuine miss. The mirrors carry the same
-                           # index, so don't crawl them for nothing.
-                continue
+    for host in JAVTXT_HOSTS:
+        hit = None
+        for variant in _javtxt_variants(code):
             try:
-                status, body = spaced_fetch(f"{host}{hit['url']}")
+                status, body = spaced_fetch(
+                    f"{host}/search?{urlencode({'type': 'id', 'q': variant})}")
             except Exception as exc:
-                last_error = f"detail fetch failed: {exc}"[:200]
-                detail_failed = True
+                last_error = f"search fetch failed: {exc}"[:200]
                 continue
-            if _is_block_page(status, body) or status != 200:
-                last_error = f"detail blocked/HTTP {status}"
-                detail_failed = True
+            if _is_block_page(status, body):
+                last_error = f"blocked page (HTTP {status})"
+                break  # this host is blocked; try the next mirror
+            if status != 200:
+                last_error = f"search HTTP {status}"
                 continue
-            result.update(_parse_javtxt_detail(body))
-            result.update({"found": True, "status": "ok", "error": ""})
-            return result
-        # Deliberate deviation from the service original, which
-        # ends on "miss" whenever any search page was clean: a
-        # number that WAS indexed but whose detail page could not
-        # be read is a source failure, not a genuine miss — the
-        # caller's retry scheduling depends on the distinction.
-        if detail_failed or not clean_seen:
-            result["status"] = "error"
-            result["error"] = last_error
-        else:
-            result["status"] = "miss"
+            clean_seen = True
+            for card in _parse_javtxt_search(body):
+                if _norm_key(card["number"]) == target:
+                    hit = card
+                    break
+            if hit:
+                break
+        if not hit:
+            if clean_seen:
+                break  # clean pages were read and no variant hit: a
+                       # genuine miss. The mirrors carry the same
+                       # index, so don't crawl them for nothing.
+            continue
+        try:
+            status, body = spaced_fetch(f"{host}{hit['url']}")
+        except Exception as exc:
+            last_error = f"detail fetch failed: {exc}"[:200]
+            detail_failed = True
+            continue
+        if _is_block_page(status, body) or status != 200:
+            last_error = f"detail blocked/HTTP {status}"
+            detail_failed = True
+            continue
+        result.update(_parse_javtxt_detail(body))
+        result.update({"found": True, "status": "ok", "error": ""})
         return result
+    # Deliberate deviation from the service original, which
+    # ends on "miss" whenever any search page was clean: a
+    # number that WAS indexed but whose detail page could not
+    # be read is a source failure, not a genuine miss — the
+    # caller's retry scheduling depends on the distinction.
+    if detail_failed or not clean_seen:
+        result["status"] = "error"
+        result["error"] = last_error
+    else:
+        result["status"] = "miss"
+    return result

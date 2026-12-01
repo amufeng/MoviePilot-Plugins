@@ -15,7 +15,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
-from .common import _pass_serialized, _serialized_state, logger
+from .common import _pass_serialized, _serialized_state, _state_guard, logger
 from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
                      safe_remove_file, validate_path)
 
@@ -67,7 +67,8 @@ class MusicMixin:
                     validate_path(base, self._music_download_root, include_root=False)
                 except SafetyError:
                     base = ""
-                    self._state["music_base_path_invalid"] = True
+                    with _state_guard(self):
+                        self._state["music_base_path_invalid"] = True
             base = os.path.realpath(base) if base else ""
 
             # Incremental fast path (优化3, 2026-11-30): when the
@@ -173,7 +174,8 @@ class MusicMixin:
                         album_map[key] = {"view": path, "src": source_by_inode[key]}
                         base_map.pop(key, None)
             if changed_pair_review or self._state.get("music_pair_rebuild_pending"):
-                self._state["music_pair_rebuild_pending"] = bool(changed_pair_review)
+                with _state_guard(self):
+                    self._state["music_pair_rebuild_pending"] = bool(changed_pair_review)
                 if not self._save_state():
                     self._music_ready = False
                     return
@@ -184,8 +186,9 @@ class MusicMixin:
             # any change landing during the rebuild makes the stored
             # fingerprint stale and forces a full rebuild next cycle
             # (self-correcting, never the other way round).
-            self._state["music_tree_fingerprint"] = fingerprint or ""
-            self._state["music_last_full_rebuild"] = time.time()
+            with _state_guard(self):
+                self._state["music_tree_fingerprint"] = fingerprint or ""
+                self._state["music_last_full_rebuild"] = time.time()
             self._save_state()
             logger.info(f"浣熊 音乐联动就绪：专辑配对 {len(album_map)} 份，基础配对 {len(base_map)} 份")
         except Exception as e:

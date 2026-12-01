@@ -15,7 +15,8 @@ import uuid
 from .adult import (adult_code_of, atomic_write_bytes, fallback_meta_from_name,
                     serialize_nfo)
 from .common import (FALLBACK_RETRY_SECONDS, PLOT_RETRY_DELAYS, _PREFETCH_UNSET,
-                     _pass_serialized, _serialized_state, logger)
+                     _pass_serialized, _serialized_state, _state_guard, logger)
+from .javdb import JavDBRateLimitError
 from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
                      safe_remove_file, validate_path, verify_written_file)
 
@@ -224,12 +225,43 @@ class AdultMixin:
         # 刮削未配置（没填账号密码）时不设闸。
         resolved = None
         if code and self._adult_scrape_configured():
+            # 入库闸门与刮削扫描同一套标题级纪律（审查 P1-1）：
+            # 全局限流冷却、该账号 20 秒标题槽、连续失败熔断此前
+            # 只活在刮削 pass 里，整理路径（尤其手动「立即整理
+            # 一次」limit=999）直调刮削全部绕过，请求节奏只剩
+            # 3 秒请求闸——正是账号被风控的形状。三道门在这里
+            # 补齐，口径与 _adult_scrape_pass 逐项对齐；过不了门
+            # 的条目按未决处理，本轮不入库、下轮再来。
+            if time.time() < float(
+                    self._state.get("adult_scrape_global_retry_at", 0) or 0):
+                return ("deferred", "JavDB 限流冷却中，暂不入库",
+                        code, 0, None, [])
+            served_by = self._adult_peek_user()
+            if served_by is None:
+                return ("deferred", "JavDB 账号都在冷却中，暂不入库",
+                        code, 0, None, [])
+            self._adult_current_user = served_by
+            self._adult_wait_title_slot(served_by)
             try:
                 found = self._adult_scrape(code)
+            except JavDBRateLimitError as exc:
+                retry_after = max(float(exc.retry_after or 300), 60)
+                with _state_guard(self):
+                    self._state["adult_scrape_global_retry_at"] = \
+                        time.time() + retry_after
+                self._notify(
+                    "浣熊 · JavDB 限流",
+                    f"JavDB 请求受限，将在约 {int(retry_after)} 秒后重试。")
+                self._adult_rotate_account()
+                return ("deferred", "JavDB 限流，暂不入库",
+                        code, 0, None, [])
             except Exception as exc:
+                self._adult_note_scrape_failure(served_by)
+                self._adult_rotate_account()
                 return ("deferred",
                         f"刮削暂不可用（{type(exc).__name__}），暂不入库",
                         code, 0, None, [])
+            self._adult_note_scrape_success(served_by)
             resolved = ("meta", found) if found else ("miss", None)
             # 本条的搜索已用完当前账号：轮巡到下一个账号，下一条
             # 入库从新账号开始（v0.9.86 多账号轮巡）。
@@ -257,7 +289,15 @@ class AdultMixin:
                         if os.path.splitext(source)[1].lower() not in self._ADULT_VIDEO_EXTS:
                             continue
                         stems.append(os.path.splitext(os.path.join(dest_dir, dest_rels[source]))[0])
-                    self._adult_place_cover_images(stems, cover_bytes, code=code)
+                    poster_source = self._adult_place_cover_images(
+                        stems, cover_bytes, code=code)
+                    # 预置成功：给刮削结论打上封面已备标记，同一轮
+                    # 的落盘步据此跳过第二次封面拉取与海报管线
+                    # （审查 P1-1）；预置失败走不到这里，落盘步
+                    # 照常走完整管线。
+                    resolved[1]["_cover_done"] = True
+                    if poster_source:
+                        resolved[1]["poster_source"] = poster_source
                     reserved_dests.add(os.path.join(dest_dir, code + ".jpg"))
                     reserved_dests.add(
                         os.path.join(dest_dir, code + "-poster.jpg"))
@@ -564,7 +604,8 @@ class AdultMixin:
             logger.error(f"浣熊 成人整理异常: {e}", exc_info=True)
         finally:
             self._adult_org_busy = False
-            self._state["adult_last_organize"] = time.time()
+            with _state_guard(self):
+                self._state["adult_last_organize"] = time.time()
             self._save_state()
 
     def _adult_job_entry(self):
@@ -859,6 +900,7 @@ class AdultMixin:
             return None
         return hashes
 
+    @_serialized_state
     def _adult_execute_pendings(self):
         self._run_due_pendings(
             "adult_pending",

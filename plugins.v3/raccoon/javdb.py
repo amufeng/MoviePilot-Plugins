@@ -434,7 +434,7 @@ class JavDBClient:
                 self._cached_host = None
                 self._cached_host_at = 0.0
 
-    def _jdb_host(self) -> str:
+    def _jdb_host(self, deadline=None) -> str:
         now = float(self.clock())
         if (
             self._cached_host in self.HOSTS
@@ -444,8 +444,15 @@ class JavDBClient:
         last_error: Optional[JavDBError] = None
         for host in self.HOSTS:
             try:
+                # The probe respects the caller's deadline like
+                # every other request (review P1-7): _request_with_
+                # retry caps each attempt at the remaining budget
+                # and raises JavDBNetworkError once it is spent,
+                # so host discovery can no longer run past the
+                # search budget it serves.
                 self._request_with_retry(
-                    host, "GET", "/api/v1/startup", timeout=12
+                    host, "GET", "/api/v1/startup", timeout=12,
+                    deadline=deadline,
                 )
             except (JavDBAuthError, JavDBRateLimitError):
                 # Host rotation must not bypass a server-directed rate-limit wait.
@@ -461,7 +468,8 @@ class JavDBClient:
 
     def _jdb_token(self, force: bool = False, deadline=None) -> str:
         """Get or log in for the active account; cache is scoped by username."""
-        return self._get_token(self._jdb_host(), force=force, deadline=deadline)
+        return self._get_token(self._jdb_host(deadline=deadline),
+                               force=force, deadline=deadline)
 
     def _get_token(self, host: str, force: bool = False, deadline=None) -> str:
         if not self.username or not self.password:
@@ -491,7 +499,17 @@ class JavDBClient:
                 else:
                     leader = False
             if not leader:
-                flight.wait()
+                # Followers wait for the leader's login — bounded
+                # by the same deadline as every other step (review
+                # P1-7): an unbounded wait could park a follower
+                # thread long past the search budget it serves.
+                # Expiry takes the ordinary network-error path.
+                if deadline is not None:
+                    remaining = deadline - float(self.clock())
+                    if remaining <= 0 or not flight.wait(timeout=remaining):
+                        raise JavDBNetworkError()
+                else:
+                    flight.wait()
                 force = False
                 continue
             try:
@@ -666,7 +684,7 @@ class JavDBClient:
             raise JavDBProtocolError()
         code = code.strip()
         deadline = float(self.clock()) + self.SEARCH_DEADLINE_SECONDS
-        preferred = self._jdb_host()
+        preferred = self._jdb_host(deadline=deadline)
         start = self.HOSTS.index(preferred)
         candidates: Sequence[str] = self.HOSTS[start:] + self.HOSTS[:start]
         last_error: Optional[JavDBError] = None
@@ -695,7 +713,7 @@ class JavDBClient:
         deadline-bounded, network/protocol failures rotate to the
         next host, auth and rate-limit failures propagate at once."""
         deadline = float(self.clock()) + self.SEARCH_DEADLINE_SECONDS
-        preferred = self._jdb_host()
+        preferred = self._jdb_host(deadline=deadline)
         start = self.HOSTS.index(preferred)
         candidates: Sequence[str] = self.HOSTS[start:] + self.HOSTS[:start]
         last_error: Optional[JavDBError] = None
