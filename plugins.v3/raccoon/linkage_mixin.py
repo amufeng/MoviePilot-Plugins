@@ -775,7 +775,7 @@ class LinkageMixin:
         """Audit a records_kept outcome at most once per torrent per
         day. 'Kept' is a standing state, not an event: auditing every
         retry fills the rolling 300-entry audit within minutes and
-        pushes real events (deletions, transfers) out of history."""
+        pushes real events (deletions, record removals) out of history."""
         now = time.time()
         seen = self._state.setdefault("records_kept_audit_at", {})
         if now - float(seen.get(thash, 0) or 0) < 86400:
@@ -815,8 +815,8 @@ class LinkageMixin:
                 # this side is already done — the same semantics
                 # _record_manifest_absent applies ("种子记录已不存在"
                 # is safe/complete). Review 主-2: this branch used to
-                # demand presence in BOTH lists, but a completed
-                # qB->TR transfer removes the qB task by design, so
+                # demand presence in BOTH lists, but IYUU's weekly
+                # qB->TR transfer removes the qB task once done, so
                 # single-sided records could never be cleared and the
                 # tail-cleanup pending retried forever.
                 continue
@@ -835,19 +835,11 @@ class LinkageMixin:
                          f"《{title or thash}》文件已删净，已清除 {'/'.join(removed)} 中的种子记录。")
         return ok_all
 
-    # ============================================================
-    # 转种 qB -> TR
-    # ============================================================
-
-
     def api_status(self, **kwargs):
         return {"success": True, "data": {
             "links": len(self._state.get("links", {})),
             "pending_deletes": len(self._state.get("pending_deletes", [])),
             "pending_approval": len(self._state.get("pending_approval", [])),
-            "pending_transfers": len(self._state.get("pending_transfers", {})),
-            "done_transfers": len(self._state.get("done_transfers", {})),
-            "transfer_blocked": len(self._state.get("transfer_blocked", {})),
             "dry_run": self._dry_run,
             "auto_delete": self._auto_delete,
             "audit_recent": self._state.get("audit", [])[-10:],

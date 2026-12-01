@@ -6,13 +6,13 @@
 - 下载与做种留在 Download（原始文件名/结构不动，种子校验永远可过）
 - MP 核心以硬链接方式把文件整理进 MediaLib（飞牛索引 MediaLib，看片/删片都在那边）
 - 视频整理由 MP 自己做（识别、重命名、硬链接入库），本插件不重复；
-  本插件只补 MP 做不了的五件事：
-  1) 转种：qB 下载完成 -> 把种子加入 TR（指 Download 原路径）校验做种 -> 移除 qB 任务
-  2) 双向删除同步：任一侧文件被删 -> 延迟后同步删除另一侧孪生文件；
+  本插件只补 MP 做不了的四件事（转种已于 v0.9.99 下线，交 IYUU
+  等成熟工具承担）：
+  1) 双向删除同步：任一侧文件被删 -> 延迟后同步删除另一侧孪生文件；
      库侧删除且整种文件已清 -> 连带删除 TR/qB 种子记录；删到订阅中的剧 -> 自动停订
-  3) 死种清道夫：每日清理 TR/qB 中“数据不存在”的错误种子记录（先校验再清）
-  4) 音乐删歌联动：专辑由 MP 整理，插件登记配对管删除同步（基础库镜像只删镜像，永不动原件）
-  5) 成人整理：按番号归档 + JavDB 刮削（MP 不认成人内容）
+  2) 死种清道夫：每日清理 TR/qB 中“数据不存在”的错误种子记录（先校验再清）
+  3) 音乐删歌联动：专辑由 MP 整理，插件登记配对管删除同步（基础库镜像只删镜像，永不动原件）
+  4) 成人整理：按番号归档 + JavDB 刮削（MP 不认成人内容）
 - 全部破坏性动作与下载器写操作受 dry_run 总闸控制：dry_run=True 时只做只读检查与报告，不改文件、不改订阅、不写下载器。
 """
 import copy
@@ -63,9 +63,9 @@ from .common import (MEDIA_EXTS as MEDIA_EXTS,
 class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
               AdultCoverMixin, MusicMixin, LinkageMixin, _PluginBase):
     plugin_name = "浣熊"
-    plugin_desc = "qBit 转移TR 做种、删片删歌腾空间、清死种、成人刮削入库，一手包办。适配飞牛影视。"
+    plugin_desc = "删片删歌腾空间、清死种、成人刮削入库，一手包办。适配飞牛影视。"
     plugin_icon = "raccoon.png"
-    plugin_version = "0.9.98"
+    plugin_version = "0.9.99"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoon_"
@@ -77,12 +77,9 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     _dry_run = True
     _auto_delete = False
     _notify_enabled = True
-    _transfer_enabled = True
     _sync_delete_enabled = True
     _sweep_enabled = True
     _delete_delay_minutes = 60
-    _transfer_mode = "now"
-    _transfer_run_once = False
     _video_directory_pick = ""
     _music_directory_pick = ""
     _download_root = ""
@@ -109,7 +106,6 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     _ADULT_VIDEO_EXTS = ADULT_VIDEO_EXTS
     _ADULT_SUBTITLE_EXTS = ADULT_SUBTITLE_EXTS
     _music_enabled = False
-    _bt_backup = "/BT_backup"
 
     # ---------------- 运行时 ----------------
     _lock = None
@@ -117,7 +113,6 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     _state: Dict[str, Any] = {}
     _tick_busy = False
     _music_ready = False
-    _music_org_busy = False
     _music_det_busy = False
     _music_album_map: Dict[str, Any] = {}
     _music_base_map: Dict[str, Any] = {}
@@ -281,7 +276,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             self._tick_busy = False
             self._music_ready = False
             self._adult_ready = False
-            self._music_org_busy = self._music_det_busy = False
+            self._music_det_busy = False
             self._adult_org_busy = self._adult_det_busy = self._adult_scrape_busy = False
             self._adult_client = None
 
@@ -290,21 +285,12 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             self._dry_run = bool(config.get("dry_run", True))
             self._auto_delete = bool(config.get("auto_delete", False))
             self._notify_enabled = bool(config.get("notify", True))
-            self._transfer_enabled = bool(config.get("transfer_enabled", True))
             self._sync_delete_enabled = bool(config.get("sync_delete_enabled", True))
             self._sweep_enabled = bool(config.get("sweep_enabled", True))
             try:
                 self._delete_delay_minutes = min(1440, max(1, int(config.get("delete_delay_minutes", 60))))
             except Exception:
                 self._delete_delay_minutes = 60
-            _tm = str(config.get("transfer_mode") or "now")
-            self._transfer_mode = _tm if _tm in ("now", "daily", "weekly") else "now"
-            # qB 的 BT_backup 目录可配（审查 P1-3）：默认 /BT_backup
-            # 是作者本机布局，其他部署 qB 的种子目录不在这里时，
-            # 在设置页改成实际路径；留空回默认。
-            self._bt_backup = str(
-                config.get("bt_backup_path") or "").strip() or "/BT_backup"
-            self._transfer_run_once = bool(config.get("transfer_run_once", False))
             self._approve_once = bool(config.get("approve_deletes_once", False))
             self._approve_confirmation = str(config.get("approve_confirmation") or "").strip()
             self._reject_once = bool(config.get("reject_deletes_once", False))
@@ -402,13 +388,13 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 self._state["state_quarantine"] = {"original": copy.deepcopy(quarantine)}
                 self._state_conflict = True
             defaults = (
-                ("links", {}), ("pending_deletes", []), ("pending_transfers", {}),
-                ("transfer_ops", {}), ("done_transfers", {}), ("sub_paused", []),
+                ("links", {}), ("pending_deletes", []),
+                ("sub_paused", []),
                 ("last_sweep", ""), ("hist_seen", []), ("pending_verify", {}),
                 ("verified_ok", {}), ("pending_verify_qb", {}), ("last_sweep_qb", ""),
-                ("transfer_blocked", {}), ("pending_approval", []), ("legacy_pending_review", []),
+                ("pending_approval", []), ("legacy_pending_review", []),
                 ("audit", []), ("last_approval_notify", 0), ("sweep_rejected", {}),
-                ("last_transfer_day", ""), ("music_pending", []), ("music_rejected", {}),
+                ("music_pending", []), ("music_rejected", {}),
                 ("tail_cleanup_pending", {}), ("records_kept_audit_at", {}),
                 ("music_last_detect", 0), ("music_album_map", {}), ("music_base_map", {}),
                 ("music_tree_fingerprint", ""), ("music_last_full_rebuild", 0),
@@ -448,7 +434,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         _onoff = lambda b: "开" if b else "关"
         logger.info(
             f"浣熊 已加载：{'已停用' if not self._enabled else ('试运行（只读）' if self._dry_run else '正式运行')}，"
-            f"转种 {_onoff(self._transfer_enabled)}，删片联动 {_onoff(self._sync_delete_enabled)}，"
+            f"删片联动 {_onoff(self._sync_delete_enabled)}，"
             f"清死种 {_onoff(self._sweep_enabled)}，自动删除 {_onoff(self._auto_delete)}，"
             f"删除延迟 {self._delete_delay_minutes} 分钟，映射 {len(self._state.get('links', {}))} 条，"
             f"音乐联动 {_onoff(self._music_enabled)}，成人整理 {_onoff(self._adult_enabled)}，"
@@ -461,8 +447,6 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         if self._enabled and not self._dry_run:
             self._start_background(self._process_tail_cleanup_pending)
         jobs_allowed = self._enabled and not self._dry_run and not self._state_conflict
-        if jobs_allowed and self._transfer_enabled and self._transfer_run_once:
-            self._start_background(self._transfer_job_entry)
         if jobs_allowed and self._approve_once:
             self._start_background(self._approval_job_entry, True, self._approve_confirmation)
         if jobs_allowed and self._reject_once:
@@ -508,22 +492,21 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                                        "item": copy.deepcopy(item), "status": "needs_review"})
                 state[key] = []
 
-        transfers = state.get("transfer_ops")
-        if not isinstance(transfers, dict):
-            transfers = {}
-            state["transfer_ops"] = transfers
-        old_pending = state.get("pending_transfers", {})
-        if isinstance(old_pending, dict):
-            for thash, item in list(old_pending.items()):
-                if thash not in transfers and isinstance(item, dict):
-                    transfers[thash] = {**copy.deepcopy(item), "phase": "tr_checking",
-                                        "legacy": True}
-            state["pending_transfers"] = copy.deepcopy(transfers)
-        blocked = state.get("transfer_blocked", {})
-        if isinstance(blocked, dict):
-            for thash, item in blocked.items():
-                if isinstance(item, dict):
-                    item.setdefault("reason", "legacy_blocked")
+        # 转种功能下线（v0.9.99，feng 拍板：转种交 IYUU 等成熟
+        # 工具）：遗留转种状态一次性丢弃——存量待定转种直接放弃，
+        # 不迁移、不加种（种子本就还在 qB，IYUU 的周一流程会接
+        # 管）；账本类键（links/music/adult）一字不动。在途动作
+        # 里转种留下的 transfer_remove:* 条目一并清掉，不进人工
+        # 复核队列。
+        for key in ("pending_transfers", "transfer_ops", "done_transfers",
+                    "transfer_blocked", "last_transfer_day",
+                    "transfer_last_scan"):
+            state.pop(key, None)
+        inflight_pre = state.get("inflight_actions")
+        if isinstance(inflight_pre, dict):
+            for action_id in [k for k in inflight_pre
+                              if str(k).startswith("transfer_remove:")]:
+                inflight_pre.pop(action_id, None)
 
         if version < 4:
             for key in ("music_album_map", "music_base_map", "adult_links"):
@@ -736,19 +719,6 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         if getattr(self, "_adult_enabled", False) \
                 and not getattr(self, "_adult_ready", False):
             problems.append("成人整理未就绪")
-        # qB 种子备份目录可读性（审查 P1-3）：转种要去这个目录
-        # 取 .torrent 文件，目录不可读时转种会静默跳过。只在
-        # init_plugin 已把配置落到实例上时才判问题——裸实例
-        # （单元测试）没有配置可校验。
-        bt_backup = str(getattr(self, "_bt_backup", "") or "/BT_backup")
-        try:
-            bt_readable = os.path.isdir(bt_backup) \
-                and os.access(bt_backup, os.R_OK)
-        except Exception:
-            bt_readable = False
-        if getattr(self, "_transfer_enabled", False) and not bt_readable \
-                and "_bt_backup" in vars(self):
-            problems.append("qB 种子备份目录不可读，转种取不到种子文件")
         return {"success": True, "data": {
             "version": self.plugin_version,
             "enabled": bool(getattr(self, "_enabled", False)),
@@ -758,8 +728,6 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             "music_ready": bool(getattr(self, "_music_ready", False)),
             "adult_ready": bool(getattr(self, "_adult_ready", False)),
             "scrape_configured": bool(self._adult_scrape_configured()),
-            "bt_backup_path": bt_backup,
-            "bt_backup_readable": bool(bt_readable),
             "counts": {
                 "links": len(state.get("links", {})),
                 "music_album": len(state.get("music_album_map", {})),
@@ -822,9 +790,6 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     def _commit_state_snapshot(self, allow_migration=False):
         return self._state_store().commit_snapshot(allow_migration)
 
-    def _commit_state_once(self, allow_migration=False):
-        return self._state_store().commit_once(allow_migration)
-
     def _notify(self, title: str, text: str):
         logger.info(f"浣熊通知 [{title}] {text}")
         if not self._notify_enabled:
@@ -836,7 +801,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
 
     def _audit(self, action: str, target, evidence: str):
         """审计流水：每个关键动作记下「做了什么 / 对谁 / 依据什么」，滚动保留最近 300 条。
-        所有交接点有据可查——任何删除、转种、停订都能事后按这条流水对账。"""
+        所有交接点有据可查——任何删除、停订都能事后按这条流水对账。"""
         try:
             log = self._state.setdefault("audit", [])
             log.append({"ts": time.time(), "action": action,
@@ -866,15 +831,6 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             if self._sync_delete_enabled:
                 self._detect_deletions()
                 self._execute_pending_deletes()
-            if self._transfer_enabled:
-                if self._transfer_due():
-                    # 日标记在扫描执行完之后才写（评审 P2-4）：扫描
-                    # 抛错或空转时不落戳，下一个 tick 仍会重试。
-                    self._scan_transfers()
-                    self._state["last_transfer_day"] = time.strftime("%Y-%m-%d")
-                    self._save_state()
-                self._check_pending_transfers()
-                self._recheck_blocked_transfers()
             self._process_tail_cleanup_pending()
             if self._sweep_enabled:
                 self._check_pending_verify()

@@ -13,7 +13,6 @@ import hashlib
 import json
 import threading
 from functools import wraps
-from pathlib import Path
 
 from app.sdk.logging import logger  # noqa: F401  (re-exported)
 
@@ -32,10 +31,6 @@ FALLBACK_RETRY_SECONDS = 30 * 86400
 # so the entry is never scraped twice nor left bare).
 _PREFETCH_UNSET = object()
 MEDIA_EXTS = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".iso", ".rmvb", ".flv", ".webm"}
-
-
-def _is_media(path: str) -> bool:
-    return Path(path).suffix.lower() in MEDIA_EXTS
 
 
 def _serialized_state(method):

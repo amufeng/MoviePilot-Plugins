@@ -8,6 +8,6 @@ extend-exclude = ["tests"]
 
 [tool.ruff.lint]
 select = ["E9", "F"]
-# F841（未用局部变量）有 4 处既有存量（linkage/transfer/ui 各
-# 方法内的死赋值），不在本轮清理范围，基线先豁免、后续再议。
+# F841（未用局部变量）有 2 处既有存量（linkage/ui 各一处死
+# 赋值），不在清理范围，基线先豁免、后续再议。
 ignore = ["F841"]

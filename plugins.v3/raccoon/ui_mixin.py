@@ -347,8 +347,8 @@ class UIMixin:
     def get_form(self):
         """配置页（v0.9.52 按「一眼清净」A 案思路收拾；v0.9.53 按
         feng 指示去掉顶部当前姿态，v0.9.55 再去掉总开关组——
-        设置页不加东西、不与简介页内容重复）：分组回到基本设置
-        → 转种 → 删片联动 → 成人 → 删除策略；参数紧跟所属功能，
+        设置页不加东西、不与简介页内容重复）：分组依次为基本设置
+        → 删片联动 → 成人整理 → 删除策略；参数紧跟所属功能，
         动作与确认码相邻；长说明沉到底部备注栏（v0.9.78 起一主题
         一条、带小标题），控件旁不挂说明。成人组与删除策略组各收进单个
         VRow（App 渲染器把每个 VRow 各画一个面板）。"""
@@ -450,20 +450,6 @@ class UIMixin:
                 col([{"component": "VSelect",
                       "props": {"model": "adult_directory", "label": "成人目录",
                                 "items": adult_dir_items}}], md=4)),
-            # 转种：开关、转种时机与 qB 种子备份目录同行（目录
-            # 可配是审查 P1-3：其他部署 qB 的 BT_backup 不在容器
-            # 根目录时，转种要能指到实际路径）。
-            title("转种"),
-            row(col([sw("transfer_enabled", "自动转种")], md=3),
-                col([sw("transfer_run_once", "立即转种一次")], md=3),
-                col([{"component": "VSelect",
-                      "props": {"model": "transfer_mode", "label": "转种时机",
-                                "items": [
-                                    {"title": "立即转移（随时）", "value": "now"},
-                                    {"title": "每天一次", "value": "daily"},
-                                    {"title": "每周一", "value": "weekly"},
-                                ]}}], md=3),
-                col([tf("bt_backup_path", "qB 种子备份目录")], md=3)),
             # 删片联动与清死种：三个联动开关与联动等待同行。
             title("删片联动"),
             row(col([sw("sync_delete_enabled", "删片联动")], md=3),
@@ -517,11 +503,7 @@ class UIMixin:
                   "主账号填 JavDB 账号和密码；备用账号一行一个，"
                   "点『＋ 添加账号』往下加行（重新打开设置页后填写），"
                   "每行右边有删除按钮。备用账号可以留空不用。"
-                  "轮巡顺序：主账号第一，备用账号按行往下。"
-                  "「qB 种子备份目录」是 qBittorrent 存放种子文件的"
-                  "BT_backup 目录，转种时去那里取种子文件，"
-                  "默认 /BT_backup；qB 的实际目录与默认不一致时，"
-                  "改成实际路径。"),
+                  "轮巡顺序：主账号第一，备用账号按行往下。"),
             alert("warning", "账号密码隐私（特别提醒）",
                   "账号和密码明文保存在 MP 的插件配置里，"
                   "能打开 MP 设置页或数据库的人都能看到，"
@@ -537,12 +519,10 @@ class UIMixin:
 
         defaults = {
             "enabled": False, "dry_run": True, "auto_delete": False, "notify": True,
-            "transfer_enabled": True, "sync_delete_enabled": True, "sweep_enabled": True,
+            "sync_delete_enabled": True, "sweep_enabled": True,
             "delete_delay_minutes": 60,
             "approve_deletes_once": False, "approve_confirmation": "",
             "reject_deletes_once": False, "reject_confirmation": "",
-            "transfer_mode": "now", "transfer_run_once": False,
-            "bt_backup_path": "/BT_backup",
             "video_directory": "", "music_directory": "",
             "music_enabled": False,
             "adult_directory": "",
@@ -631,17 +611,6 @@ class UIMixin:
         返回 (圆点色, 动作词, 详情, 时间文案) 列表，时间河在前、
         等待类在后，最多 7 行。"""
         timed, waiting = [], []
-        done = [v for v in st.get("done_transfers", {}).values()
-                if isinstance(v, dict) and v.get("ts")]
-        if done:
-            latest_day = time.localtime(max(v["ts"] for v in done))[:3]
-            batch = sorted((v for v in done
-                            if time.localtime(v["ts"])[:3] == latest_day),
-                           key=lambda v: v["ts"])
-            head = batch[-1]
-            detail = (head.get("title") or "（未命名）") if len(batch) == 1 \
-                else f"{head.get('title') or '（未命名）'} 等 {len(batch)} 个"
-            timed.append((head["ts"], "indigo", "转种完成", detail))
         recent = sorted((r for r in (st.get("adult_recent") or []) if r.get("ts")),
                         key=lambda r: r["ts"], reverse=True)
         if recent:
@@ -675,10 +644,6 @@ class UIMixin:
         if n_waiting:
             waiting.append(("amber", "待删除",
                             f"{n_waiting} 项已排队，时间到自动执行", "等待中"))
-        for v in list(st.get("transfer_blocked", {}).values())[:1]:
-            waiting.append(("red", "转种受阻",
-                            f"{v.get('title') or ''} 文件只有 {v.get('present')}/{v.get('total')} 个完整",
-                            "已停下"))
         dl_root = getattr(self, "_adult_download_root", "") or ""
         for name in st.get("adult_failed", {}):
             if self._dir_has_files(os.path.join(dl_root, name)):
@@ -695,27 +660,21 @@ class UIMixin:
 
     def get_page(self) -> Optional[List[dict]]:
         """介绍页（v0.9.51 换装「一眼清净」A 案，feng 选定）：第一行
-        一句话报状态（有没有事要他管），一行四个大数字（家底），
+        一句话报状态（有没有事要他管），一行三个大数字（家底），
         一条最近动态河（各功能最新动静合并），最后三行讲它管什么。
         数字全页只出现一次；配置值不上本页。"""
         st = self._state or {}
         album_map = getattr(self, "_music_album_map", {}) or {}
         base_map = getattr(self, "_music_base_map", {}) or {}
 
-        n_ops = len(st.get("transfer_ops", {}))
-        n_blocked = len(st.get("transfer_blocked", {}))
         n_pending = len(st.get("pending_approval", []))
         n_waiting = (len(st.get("pending_deletes", []))
                      + len(st.get("music_pending", []))
                      + len(st.get("adult_pending", [])))
-        # 统计口径（feng 2026-11-29 定）：转种只算最近 7 天；配对、
-        # 音乐、成人一律以本地实际为准——账本里登记过不算数，
-        # 磁盘上两边文件都还在的配对、库里实存的条目才算。
+        # 统计口径（feng 2026-11-29 定）：配对、音乐、成人一律以
+        # 本地实际为准——账本里登记过不算数，磁盘上两边文件都
+        # 还在的配对、库里实存的条目才算。
         now_ts = time.time()
-        n_done = sum(
-            1 for v in st.get("done_transfers", {}).values()
-            if isinstance(v, dict)
-            and now_ts - float(v.get("ts") or 0) < 7 * 86400)
         # 磁盘实况计数缓存 60 秒（审查 建-6）：全量点算要对上万
         # 个配对逐个查磁盘，每次打开页面都重算一遍是无谓 I/O；
         # 数字口径不变（仍以磁盘实况为准），只是允许一分钟内
@@ -747,7 +706,7 @@ class UIMixin:
         # 显示绿点「一切正常」，用户无从察觉。
         if getattr(self, "_state_conflict", False):
             hero_tone, hero_title = "bad", "状态存档冲突，插件已只读冻结"
-            hero_note = ("删除、转种等动作已全部暂停保护数据；"
+            hero_note = ("删除等动作已全部暂停保护数据；"
                          "先不要在别处改动插件数据，重启 MoviePilot 后"
                          "若仍出现，请把这条提示告诉维护者")
         elif getattr(self, "_path_root_errors", False):
@@ -757,8 +716,6 @@ class UIMixin:
                          "路径是否正确，再回设置页重新选一次")
         elif n_pending:
             hero_tone, hero_title = "warn", f"有 {n_pending} 项等你批准"
-        elif n_blocked:
-            hero_tone, hero_title = "bad", f"有 {n_blocked} 个转种受阻"
         elif n_failed:
             hero_tone, hero_title = "warn", f"有 {n_failed} 部没整理成"
         elif missing_kinds:
@@ -774,8 +731,6 @@ class UIMixin:
         sub_parts = []
         if n_waiting:
             sub_parts.append(f"等联动删除 {n_waiting} 项")
-        if n_ops:
-            sub_parts.append(f"转种进行中 {n_ops} 个")
         if hero_note:
             hero_sub = hero_note
         elif hero_tone == "ok":
@@ -796,7 +751,7 @@ class UIMixin:
                     ]},
                 ]}
 
-        # ---- 第二行：四个大数字（全页只出现一次）----
+        # ---- 第二行：三个大数字（全页只出现一次）----
         def _num(value, label, suffix=""):
             if suffix:
                 value_node = {"component": "div",
@@ -815,8 +770,6 @@ class UIMixin:
 
         nums = {"component": "div", "props": {"class": "raccoon-nums"},
                 "content": [
-                    _num(f"{n_done:,}", "转种 · 近 7 天") if self._transfer_enabled
-                    else _num("—", "转种 · 未开启"),
                     _num(f"{n_links_live:,}", "媒体库配对"),
                     _num(f"{n_albums_live:,}", "音乐专辑") if self._music_enabled
                     else _num("—", "音乐 · 未开启"),
@@ -856,8 +809,8 @@ class UIMixin:
 
         # ---- 第四块：它管什么（三行）----
         about_lines = [
-            ("转", "qB 下完自动转 TR 做种，逐个文件核对，缺一个都不转"),
             ("删", "在飞牛里删片删歌，下载目录的原件和种子记录同步清掉，空间真腾出来"),
+            ("清", "文件已经没了的死种记录，先校验确认再清掉，不误删还在做种的"),
             ("成", "成人内容按番号整理入库，海报、简介、演员一次刮齐"),
         ]
         about_nodes = [

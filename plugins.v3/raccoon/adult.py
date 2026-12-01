@@ -68,10 +68,6 @@ def atomic_write_bytes(path, content):
         raise
 
 
-def atomic_write_text(path, text):
-    atomic_write_bytes(path, text.encode("utf-8"))
-
-
 def adult_code_of(text):
     """Extract a normalized catalog number from a title or path component."""
     value = (text or "").upper()
