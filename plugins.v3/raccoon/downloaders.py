@@ -4,7 +4,7 @@
 Everything that talks to the qBittorrent / Transmission client
 objects lives here: acquiring the instances from MoviePilot's
 DownloaderHelper, reading torrent lists, and the per-kind call
-dispatch for record remove / start / recheck. The plugin
+dispatch for record remove / start / stop / recheck. The plugin
 keeps its historical method names as thin forwards
 (``_downloaders``, ``_call_remove``, ``_query_torrents``, ...),
 so call sites and behavior are unchanged; the gateway is the
@@ -111,6 +111,14 @@ class DownloaderGateway:
         return inst.start_torrents(ids=[thash])
 
     @staticmethod
+    def _stop_qb_record(inst, thash):
+        return inst.stop_torrents(ids=[thash])
+
+    @staticmethod
+    def _stop_tr_record(inst, thash):
+        return inst.stop_torrents(ids=[thash])
+
+    @staticmethod
     def _adapter_result_ok(result) -> bool:
         return not (result is False or
                     (isinstance(result, dict) and result.get("success") is False))
@@ -140,6 +148,22 @@ class DownloaderGateway:
         except Exception as e:
             logger.error(
                 f"浣熊 启动 {kind or 'qB'} 种子记录失败 {thash}: {e!r}")
+            return False
+        return self._adapter_result_ok(result)
+
+    def call_stop(self, inst, thash, kind=None) -> bool:
+        """暂停一条种子记录，按 kind（"qB"/"TR"）显式分发。
+        MP 3.2.9 实测两个客户端类都有 stop_torrents(ids)，
+        与 start_torrents 对称（v0.9.100 第 1 条新增）。"""
+        if not self._owner._side_effects_allowed():
+            return False
+        adapter = (self._stop_tr_record if kind == "TR"
+                   else self._stop_qb_record)
+        try:
+            result = adapter(inst, thash)
+        except Exception as e:
+            logger.error(
+                f"浣熊 暂停 {kind or 'qB'} 种子记录失败 {thash}: {e!r}")
             return False
         return self._adapter_result_ok(result)
 

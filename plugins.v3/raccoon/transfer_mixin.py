@@ -251,6 +251,10 @@ class TransferMixin:
         """启动一条种子记录，按 kind（"qB"/"TR"）显式分发。"""
         return self._gateway().call_start(inst, thash, kind=kind)
 
+    def _call_stop(self, inst, thash, kind=None) -> bool:
+        """暂停一条种子记录，按 kind（"qB"/"TR"）显式分发。"""
+        return self._gateway().call_stop(inst, thash, kind=kind)
+
     def _recheck(self, name, inst, hashes):
         """True=accepted, False=rejected/unavailable, None=unknown remote outcome."""
         return self._gateway().recheck(name, inst, hashes)

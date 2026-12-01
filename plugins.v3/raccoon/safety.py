@@ -162,7 +162,21 @@ def _restore_quarantine(quarantine, original):
         return False
 
 
-def safe_remove_file(path, expected_key, allowed_roots, source_path=None, protected_roots=None):
+def _check_fingerprint(st, expected_size, expected_mtime):
+    """Reject when the file no longer matches its registered
+    size/mtime fingerprint: the inode identity alone cannot tell a
+    reused inode (original deleted, new file landed on the same
+    inode) from the recorded file, but size+mtime practically can.
+    Either expectation may be None (legacy records), which skips
+    that half of the check."""
+    if expected_size is not None and st.st_size != expected_size:
+        raise SafetyError("目标文件大小与登记指纹不一致，疑似已被新文件复用")
+    if expected_mtime is not None and int(st.st_mtime) != int(expected_mtime):
+        raise SafetyError("目标文件修改时间与登记指纹不一致，疑似已被新文件复用")
+
+
+def safe_remove_file(path, expected_key, allowed_roots, source_path=None, protected_roots=None,
+                     expected_size=None, expected_mtime=None):
     """Remove only the recorded regular file after atomically quarantining it."""
     target = _absolute_path(path)
     roots = [_absolute_path(root) for root in (allowed_roots or []) if root]
@@ -187,6 +201,7 @@ def safe_remove_file(path, expected_key, allowed_roots, source_path=None, protec
         raise SafetyError("目标不再是普通文件")
     if (st.st_dev, st.st_ino) != expected:
         raise SafetyError("目标文件身份与登记不一致")
+    _check_fingerprint(st, expected_size, expected_mtime)
     if st.st_nlink != 1:
         raise SafetyError("目标文件仍有其他硬链接")
 
@@ -200,6 +215,7 @@ def safe_remove_file(path, expected_key, allowed_roots, source_path=None, protec
         moved = os.lstat(quarantine)
         if not stat.S_ISREG(moved.st_mode) or (moved.st_dev, moved.st_ino) != expected:
             raise SafetyError("隔离后的文件身份与登记不一致，拒绝删除")
+        _check_fingerprint(moved, expected_size, expected_mtime)
         if moved.st_nlink != 1:
             raise SafetyError("隔离后的文件仍有其他硬链接")
         if source_path and os.path.lexists(source_path):

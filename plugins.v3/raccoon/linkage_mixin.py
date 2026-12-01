@@ -17,6 +17,7 @@ import uuid
 from app.db.oper.transferhistory import TransferHistoryOper
 
 from .common import _serialized_state, _state_digest, logger
+from .downloaders import tget as _dl_tget
 from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
                      safe_remove_file, validate_directory_pair, validate_path)
 
@@ -127,9 +128,14 @@ class LinkageMixin:
             key = f"{st.st_dev}:{st.st_ino}"
             old = links.get(key)
             if not old or old.get("lib") != path or old.get("dl") != src_path:
+                # fp_size/fp_mtime 是配对文件的指纹（第 3 条）：双侧是
+                # 同一 inode，库侧 stat 即文件本体；执行闸靠它分辨
+                # 「inode 被新世代文件复用」，单靠 inode 分辨不出。
                 links[key] = {"lib": path, "dl": src_path,
                               "hash": thash or (old or {}).get("hash"),
-                              "title": title or (old or {}).get("title")}
+                              "title": title or (old or {}).get("title"),
+                              "fp_size": st.st_size,
+                              "fp_mtime": int(st.st_mtime)}
                 added += 1
         return added
 
@@ -163,10 +169,19 @@ class LinkageMixin:
                 key = f"{st.st_dev}:{st.st_ino}"
                 old = links.get(key)
                 if old and old.get("lib") == path and old.get("dl") == source:
+                    # 路径没变的旧条目只补缺失的指纹（第 3 条），不
+                    # 覆写已有指纹：覆写会把「文件已被换代」的证据
+                    # 洗掉，执行闸就永远查不出 inode 复用。
+                    if "fp_size" not in old or "fp_mtime" not in old:
+                        old["fp_size"] = st.st_size
+                        old["fp_mtime"] = int(st.st_mtime)
+                        changed = True
                     continue
                 links[key] = {"lib": path, "dl": source,
                               "hash": (old or {}).get("hash"),
-                              "title": (old or {}).get("title")}
+                              "title": (old or {}).get("title"),
+                              "fp_size": st.st_size,
+                              "fp_mtime": int(st.st_mtime)}
                 changed = True
         return changed
 
@@ -186,8 +201,29 @@ class LinkageMixin:
             lib, dl = info.get("lib"), info.get("dl")
             lib_ok = bool(lib) and os.path.exists(lib)
             dl_ok = bool(dl) and os.path.exists(dl)
+            if lib_ok:
+                # 身份新鲜度核验（第 2 条）：洗版把库文件换成新文件
+                # 时路径还在、inode 已变，只看路径存在会把旧配对判
+                # 活，旧下载文件从此永生滞留。身份不符按库侧缺失
+                # 处理（下载侧走既有单侧缺失管线），并给条目打上
+                # lib_replaced 标记，安全门据此按身份而非路径存在
+                # 判断「另一侧恢复」。lstat 失败本轮跳过核验，不误判。
+                try:
+                    lst = os.lstat(lib)
+                    if f"{lst.st_dev}:{lst.st_ino}" != key:
+                        lib_ok = False
+                        if not info.get("lib_replaced"):
+                            info["lib_replaced"] = True
+                            changed = True
+                            self._audit(
+                                "link_generation_replaced", lib,
+                                "媒体库同路径已是新文件（洗版换代），旧配对按库侧缺失处理")
+                except OSError:
+                    pass
             if lib_ok and dl_ok:
                 info.pop("dry_notified", None)
+                if info.pop("lib_replaced", None):
+                    changed = True
                 if info.pop("nlink_blocked", None):
                     # 配对已恢复正常：清掉一次性的跳过标记，否则这对
                     # 日后真被硬链接数拦下时会静默跳过、不再留日志。
@@ -334,7 +370,19 @@ class LinkageMixin:
         if not self._delete_target_allowed(twin):
             return False, "目标位于受保护的音乐基础库"
         if os.path.lexists(source):
-            return False, f"配对的另一侧已恢复或仍然存在：{source}"
+            replaced = (p.get("origin") == "lib" and link.get("lib_replaced"))
+            if not replaced:
+                return False, f"配对的另一侧已恢复或仍然存在：{source}"
+            # 换代条目（第 2 条）：源路径被新世代文件占用是预期
+            # 状态，「恢复」只认身份——身份与登记一致才是原文件
+            # 真回来了；身份不同则放行，目标侧另有身份+指纹核验。
+            try:
+                expected_key = parse_identity_key(key)
+                sst = os.lstat(source)
+            except (OSError, SafetyError):
+                return False, "文件身份或目标状态无法核验"
+            if (sst.st_dev, sst.st_ino) == expected_key:
+                return False, f"配对的另一侧已恢复或仍然存在：{source}"
         try:
             parse_identity_key(key)
             validate_path(twin, twin_root, include_root=False)
@@ -347,6 +395,14 @@ class LinkageMixin:
             return False, "文件身份或目标状态无法核验"
         if len(expected) != 2 or (st.st_dev, st.st_ino) != expected:
             return False, "目标文件身份与登记不一致"
+        # 指纹复核（第 3 条）：inode 身份对得上也可能是新世代文件
+        # 复用了同一 inode（原文件删后新文件恰落到同一 inode）；
+        # 登记时的大小/修改时间几乎不可能与新文件全同，据此分辨。
+        # 旧账本缺指纹字段的条目放行，重建会自然补齐，不误拦存量。
+        fp_size, fp_mtime = link.get("fp_size"), link.get("fp_mtime")
+        if fp_size is not None and fp_mtime is not None:
+            if st.st_size != fp_size or int(st.st_mtime) != int(fp_mtime):
+                return False, "目标文件与登记指纹不一致，疑似已被新文件复用"
         if not os.path.isfile(twin) or os.path.islink(twin):
             return False, "目标不再是普通文件"
         if st.st_nlink != 1:
@@ -362,6 +418,8 @@ class LinkageMixin:
             action = ("sync_delete_obsolete" if "已不存在" in reason
                       else "sync_delete_cancelled")
             self._audit(action, p.get("twin"), reason)
+            if "指纹" in reason:
+                self._retire_stale_link(p)
             return False
         action_id = p.setdefault("id", uuid.uuid4().hex)
         action_record = {"item": copy.deepcopy(p), "started": time.time(), "phase": "unlink_in_progress"}
@@ -374,29 +432,118 @@ class LinkageMixin:
         link = self._state.get("links", {}).get(p.get("key"), {})
         source = link.get("lib") if p.get("origin") == "lib" else link.get("dl")
         root = self._library_root if p.get("origin") == "dl" else self._download_root
+        # 换代条目（第 2 条）：库侧路径上是新世代文件，safe_remove_file
+        # 按「路径存在即另一侧恢复」判断会误拦；身份已在安全门按
+        # 登记核验过，这里不再传 source_path。
+        source_arg = None if (p.get("origin") == "lib"
+                              and link.get("lib_replaced")) else source
         try:
-            size = safe_remove_file(twin, p.get("key"), [root], source_path=source,
-                                    protected_roots=self._protected_roots())
+            size = safe_remove_file(twin, p.get("key"), [root], source_path=source_arg,
+                                    protected_roots=self._protected_roots(),
+                                    expected_size=link.get("fp_size"),
+                                    expected_mtime=link.get("fp_mtime"))
         except SafetyError as e:
             logger.warning(f"浣熊 安全闸阻止删除 {twin}: {e}")
             self._audit("sync_delete_cancelled", twin, str(e))
+            if "指纹" in str(e):
+                self._retire_stale_link(p)
             self._finish_action(action_id)
             return False
         self._state.setdefault("inflight_actions", {}).pop(action_id, None)
         self._state.setdefault("tail_cleanup_pending", {})
         thash = p.get("hash")
         if thash:
-            alive = [v for v in self._state["links"].values()
-                     if v.get("hash") == thash and os.path.exists(v.get("dl") or "")]
+            # 同批已排队的待删不算「存活」：整季一次删净时逐集
+            # 执行，后面的集还躺在待删队列里等删，不能因为它们
+            # 此刻还在磁盘上就误判局部删除、去暂停一颗马上要清
+            # 记录的种；分流判错了也有尾清的全量清单终核兜底。
+            queued_keys = {q.get("key")
+                           for q in self._state.get("pending_deletes", [])}
+            alive = [v for k2, v in self._state["links"].items()
+                     if v.get("hash") == thash and k2 not in queued_keys
+                     and os.path.exists(v.get("dl") or "")]
             if not alive:
                 self._state["tail_cleanup_pending"][thash] = {
                     "title": p.get("title"), "queued": time.time(), "source": "file_delete"}
+            else:
+                # 局部删除（第 1 条）：同种还有文件留在下载目录，
+                # 种子照常运行会把刚删的文件当未完成重新下回来，
+                # 先整颗暂停；暂停失败只记审计，不阻塞删除主流程。
+                self._pause_partially_deleted_torrent(thash, p.get("title"))
         self._state["links"].pop(p.get("key"), None)
         if not self._save_state():
             return False
         self._cleanup_empty_dirs(twin)
         self._process_tail_cleanup_pending()
         return True
+
+    def _retire_stale_link(self, p):
+        """注销指纹已失效的配对（第 3 条）：inode 被新世代文件复用
+        后，旧配对永远过不了指纹复核，留着只会每轮重复排队再取消；
+        注销后新文件由重建按新身份重新登记。"""
+        key = p.get("key")
+        if not key:
+            return
+        self._state.get("links", {}).pop(key, None)
+        self._purge_stale_approvals("file", key)
+        self._audit("link_fingerprint_stale", p.get("twin"),
+                    "配对指纹失效，已注销旧登记，新文件将按新身份重新登记")
+
+    @staticmethod
+    def _torrent_is_stopped(torrent) -> bool:
+        """Best-effort stopped check across qB/TR torrent shapes."""
+        flag = _dl_tget(torrent, "is_paused", "paused", default=None)
+        if isinstance(flag, bool):
+            return flag
+        state = str(_dl_tget(torrent, "status", "state",
+                             default="") or "").lower()
+        return state == "stopped" or state.startswith("paused") \
+            or state.startswith("stopped")
+
+    def _pause_partially_deleted_torrent(self, thash, title):
+        """局部删除后暂停种子（第 1 条，借鉴 MediaSyncDel）。
+
+        同一颗种还有别的文件留在下载目录时，种子若照常运行，
+        下载器校验或续传会把刚删掉的文件当未完成重新下回来，
+        与删除意图正相反。暂停是整颗种粒度：宁可整颗停住，
+        也不让删掉的部分复活。两个下载器都查，谁有这颗种就
+        停谁；已是暂停态的不重复打扰。暂停失败只记审计，
+        不阻塞删除主流程。"""
+        try:
+            _qn, qb_inst, _tn, tr_inst = self._downloaders()
+        except Exception as e:
+            self._audit("torrent_pause_failed", title,
+                        f"获取下载器失败，局部删除后未能暂停种子：{type(e).__name__}")
+            return
+        paused, failed = [], []
+        for label, inst in (("TR", tr_inst), ("qB", qb_inst)):
+            if inst is None:
+                continue
+            ok, torrents = self._query_torrents(inst)
+            if not ok:
+                failed.append(label)
+                continue
+            torrent = next((t for t in torrents
+                            if self._thash(t) == thash), None)
+            if torrent is None or self._torrent_is_stopped(torrent):
+                continue
+            if self._call_stop(inst, thash, kind=label):
+                paused.append(label)
+            else:
+                failed.append(label)
+        if paused:
+            self._audit("torrent_paused_partial", title,
+                        f"种子只删了一部分文件，已暂停 {'/'.join(paused)} 中的种子记录防回下，"
+                        f"hash={str(thash)[:12]}")
+            self._notify("浣熊 · 种子已暂停",
+                         f"《{title or thash}》只删了其中一部分文件，已把 "
+                         f"{'/'.join(paused)} 里的这颗种子暂停，"
+                         "防止下载器把删掉的文件重新下载回来。"
+                         "想继续做种的话，在下载器里手动恢复即可。")
+        if failed:
+            self._audit("torrent_pause_failed", title,
+                        f"局部删除后暂停种子未成功：{'/'.join(failed)}，"
+                        f"hash={str(thash)[:12]}")
 
     def _queue_approval(self, item):
         """Add an item to a versioned approval batch; every change invalidates old approval."""
@@ -528,6 +675,8 @@ class LinkageMixin:
                 action = ("sync_delete_obsolete" if "已不存在" in reason
                           else "sync_delete_cancelled")
                 self._audit(action, item.get("twin"), reason)
+                if "指纹" in reason:
+                    self._retire_stale_link(item)
                 changed = True
                 continue
             if not self._auto_delete:

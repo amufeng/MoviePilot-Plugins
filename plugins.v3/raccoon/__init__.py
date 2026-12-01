@@ -65,7 +65,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊"
     plugin_desc = "删片删歌腾空间、清死种、成人刮削入库，一手包办。适配飞牛影视。"
     plugin_icon = "raccoon.png"
-    plugin_version = "0.9.99"
+    plugin_version = "0.9.100"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoon_"
