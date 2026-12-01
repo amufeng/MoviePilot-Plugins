@@ -54,7 +54,14 @@ class MusicMixin:
         return digest.hexdigest()
 
     @_pass_serialized("_music_pass_lock")
-    def _music_bootstrap(self):
+    def _music_bootstrap(self, save=True):
+        # save=False 是给 _music_detect 用的（审计 发现8）：同一轮
+        # pass 内状态只在内存同一字典里演进，中间落盘没有任何其他
+        # 读者（其他 pass 读的也是内存 self._state），侦测的 finally
+        # 会统一提交一次。独立启动调用点（__init__ 后台线程）用默认
+        # save=True 保留自存。崩溃恢复：侦测幂等（pending 按 key 去
+        # 重、配对按 inode 重建），推迟落盘丢的只是本轮侦测结论，
+        # 下一轮原样重检，不丢已执行删除、不产生重复删除。
         pair = self._validated_pair("音乐", self._music_download_root, self._music_library_root)
         if not pair:
             return
@@ -175,7 +182,7 @@ class MusicMixin:
             if changed_pair_review or self._state.get("music_pair_rebuild_pending"):
                 with _state_guard(self):
                     self._state["music_pair_rebuild_pending"] = bool(changed_pair_review)
-                if not self._save_state():
+                if save and not self._save_state():
                     self._music_ready = False
                     return
             self._music_album_map = album_map
@@ -188,7 +195,8 @@ class MusicMixin:
             with _state_guard(self):
                 self._state["music_tree_fingerprint"] = fingerprint or ""
                 self._state["music_last_full_rebuild"] = time.time()
-            self._save_state()
+            if save:
+                self._save_state()
             logger.info(f"浣熊 音乐联动就绪：专辑配对 {len(album_map)} 份，基础配对 {len(base_map)} 份")
         except Exception as e:
             logger.error(f"浣熊 音乐联动启动失败: {e}", exc_info=True)
@@ -200,7 +208,7 @@ class MusicMixin:
         if not self._validated_pair("音乐", self._music_download_root, self._music_library_root):
             return
         try:
-            self._music_bootstrap()
+            self._music_bootstrap(save=False)
         except Exception as exc:
             logger.warning(f"浣熊 音乐配对实况刷新失败，保留现有账本: {type(exc).__name__}")
         self._music_det_busy = True
@@ -238,6 +246,7 @@ class MusicMixin:
                         if not source_ok:
                             target, side = pair["view"], "整理目录镜像"
                             gone = "音乐基础库里的原件"
+                            scene = self.SCENE_MUSIC_BASE_DELETED
                         elif not view_ok:
                             pairs.pop(key, None)
                             changed = True
@@ -247,16 +256,20 @@ class MusicMixin:
                     elif not view_ok:
                         target, side = pair["src"], "音乐做种目录原件"
                         gone = "音乐整理目录里的整理份"
+                        scene = self.SCENE_MUSIC_VIEW_DELETED
                     else:
                         target, side = pair["view"], "音乐整理目录整理份"
                         gone = "音乐做种目录里的原件"
+                        scene = self.SCENE_MUSIC_SOURCE_DELETED
                     pend.append({"id": uuid.uuid4().hex, "kind": kind, "key": key,
                                  "twin": target, "view": pair["view"], "src": pair["src"],
                                  "detected": now, "due": now + self._delete_delay_minutes * 60,
-                                 "evidence": f"{gone}已消失；待处理目标为{side}"})
+                                 "evidence": f"{gone}已消失；待处理目标为{side}",
+                                 "reason": f"{gone}已消失，联动清掉{side}这份",
+                                 "scene": scene})
                     changed = True
-            if changed:
-                self._save_state()
+            # 本轮提交统一收敛到 finally（审计 发现8）：changed 时
+            # 不再单独存一次，music_last_detect 的节流语义不变。
         except Exception as e:
             logger.error(f"浣熊 音乐删除侦测异常: {e}", exc_info=True)
         finally:
@@ -274,11 +287,24 @@ class MusicMixin:
         if isinstance(base_pair, dict) and base_pair.get("src") == item.get("src"):
             pair = base_pair
             pairs = self._music_base_map
+        ledger_stale = False
         if isinstance(pair, dict) and (pair.get("view") != item.get("view")
                 or pair.get("src") != item.get("src")):
+            # 账本在席但与待删项快照对不上（审计 发现1）：配对在
+            # 等待期内被重建/改名整理（同 inode、新路径）就会这样。
+            # 账本一致性不是承重墙——硬拒会让待删项永久执行不掉、
+            # 自动路径每 5 分钟重试刷一条审计且永不自愈。保留基础
+            # 库保护检查（目标落在受保护根内仍拒）后，与下面的账本
+            # 缺席分支同路：以待删项自带快照为准，靠磁盘终核兜底
+            # （源须已消失、目标 lstat 身份须等于登记 key、须唯一
+            # 链接、须在允许根内；kind=base 且目标为基础库原件的
+            # 禁删检查在下文对快照同样生效）。
             if self._delete_target_allowed(item.get("twin")) is False:
                 return False, "目标位于受保护的音乐基础库"
-            return False, "音乐配对账本与待删项不一致"
+            if not item.get("view") or not item.get("src"):
+                return False, "音乐配对账本与待删项不一致"
+            pair = {"view": item.get("view"), "src": item.get("src")}
+            ledger_stale = True
         if not isinstance(pair, dict):
             # 账本缺席（侦测按 inode 重建账本后旧条目被注销）不作为
             # 否决理由：以待删项自带的配对记录为准，后面的磁盘实况
@@ -323,6 +349,10 @@ class MusicMixin:
             return False, "音乐目标已不存在"
         except (OSError, TypeError, ValueError, SafetyError):
             return False, "音乐目标身份无法核验"
+        if ledger_stale:
+            self._audit("music_delete_ledger_stale", twin,
+                        "音乐配对账本在等待期内已变（重建/改名整理），"
+                        "已按待删项快照与磁盘终核放行")
         return True, ""
 
     def _music_cleanup_dirs(self, file_path):
@@ -367,11 +397,14 @@ class MusicMixin:
         action_id = item.setdefault("id", uuid.uuid4().hex)
         kind = item.get("mkind") or item.get("kind")
         pair_map = self._music_base_map if kind == "base" or item.get("key") in self._music_base_map else self._music_album_map
-        # 账本缺席时与 _music_gates_pass 对齐（审查 P0-4）：闸门已按
-        # 待删项自带的 view/src 快照放行，执行侧若仍只查账本会拿到
-        # 空配对、source=None，删除必败、待删项永远执行不掉。
-        pair = pair_map.get(item.get("key")) or {
-            "view": item.get("view"), "src": item.get("src")}
+        # 账本缺席/已变时与 _music_gates_pass 对齐（审查 P0-4、审计
+        # 发现1）：闸门已按待删项自带的 view/src 快照放行，执行侧
+        # 若仍按账本（缺席时为空、已变时为新路径）取 source，会拿到
+        # 空配对或错误的一侧，删除必败、待删项永远执行不掉。
+        pair = pair_map.get(item.get("key"))
+        if not isinstance(pair, dict) or pair.get("view") != item.get("view") \
+                or pair.get("src") != item.get("src"):
+            pair = {"view": item.get("view"), "src": item.get("src")}
         source = pair.get("src") if item.get("twin") == pair.get("view") else pair.get("view")
         root = self._music_library_root if item.get("twin") == pair.get("view") else self._music_download_root
         if not self._begin_action(action_id, item):

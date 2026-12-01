@@ -284,6 +284,77 @@ class AdultScrapeMixin:
         self._save_state()
         return result.metadata if result.kind is JavDBOutcomeKind.FOUND else None
 
+    def _adult_borrowed_scrape(self, code):
+        """_adult_scrape for one borrowed-cover candidate, under
+        the scrape pass's accounting discipline （审计 发现10）.
+
+        The borrowed-cover branch used to call _adult_scrape
+        bare: the lookup landed on a rotation account but
+        bypassed the pass's four disciplines — the global
+        rate-limit pause was never consulted, no title slot was
+        waited, successes/failures went unrecorded (so the
+        3-failure breaker never saw them), the rotation cursor
+        never advanced (up to five candidates could pile onto
+        one account), and a JavDBRateLimitError was swallowed
+        by the caller's blanket except, so an IP-wide limit
+        paused nothing. This wrapper wires the same four
+        disciplines the pass loop runs per title into the
+        branch's call site (the branch is NOT the pass: no
+        per-title failed-entry bookkeeping — candidate codes
+        are other titles, not ledger entries). Returns the
+        metadata dict, or None when the title is a valid miss
+        or the lookup could not run (global pause in effect,
+        every account cooling, lookup failed) — the caller
+        treats all of those as "no jacket from JavDB for this
+        candidate" and moves on, exactly like the old bare call.
+        """
+        if time.time() < float(
+                self._state.get("adult_scrape_global_retry_at", 0) or 0):
+            return None
+        user = self._adult_peek_user()
+        if user is None:
+            # No account configured, or every account cooling:
+            # not a failure of any account — stay silent, like
+            # the pass stopping quietly on the same condition.
+            return None
+        self._adult_wait_title_slot(user)
+        served_by = user
+        # Commit the peeked account as this lookup's account, so
+        # the scrape sticks to it and the rotation below advances
+        # from it (peek alone never moves the cursor) — the pass
+        # loop commits its peek the same way.
+        self._adult_current_user = user
+        try:
+            meta = self._adult_scrape(code)
+        except JavDBRateLimitError as exc:
+            # Same handling as the pass: an explicit JavDB limit
+            # may be IP-wide, so it pauses scraping globally and
+            # is never just swallowed. No failure note and no
+            # rotation — the pass breaks before both, too.
+            retry_after = max(float(exc.retry_after or 300), 60)
+            retry_at = time.time() + retry_after
+            with _state_guard(self):
+                self._state["adult_scrape_global_retry_at"] = retry_at
+            self._notify(
+                "浣熊 · JavDB 限流",
+                f"JavDB 请求受限，将在约 {int(retry_after)} 秒后重试。")
+            self._save_state()
+            return None
+        except Exception as exc:
+            self._adult_note_scrape_failure(served_by)
+            self._adult_rotate_account()
+            self._save_state()
+            logger.warning(
+                f"浣熊 借封面刮削失败 {code}: {type(exc).__name__}")
+            return None
+        # A valid miss (meta None) still counts as served: the
+        # pass notes success for the fallback outcome a miss
+        # leads to, and the account did nothing wrong.
+        self._adult_note_scrape_success(served_by)
+        self._adult_rotate_account()
+        self._save_state()
+        return meta
+
     def _javtxt_fetch(self, url):
         """One javtxt page fetch through the MP proxy; returns
         (status, text) and lets transport errors raise — the
@@ -387,38 +458,66 @@ class AdultScrapeMixin:
         self._ave_index_cache = index
         return index
 
-    def _adult_ave_pro(self, code):
-        """The AVEntertainments product id recorded for a number.
+    def _adult_ave_pro_seeded(self, code):
+        """The state-seeded AVEntertainments product id, or None.
 
-        A state seed (state key adult_ave_pro) wins when present;
-        otherwise the bundled offline index is consulted. Absence
-        simply means the metadata route is skipped — the jacket
-        route above needs no mapping.
+        State key adult_ave_pro holds ids recorded at runtime
+        (discovered or hand-seeded). A non-numeric or zero value
+        counts as absent.
         """
         mapping = self._state.get("adult_ave_pro") or {}
         try:
             seeded = int(mapping.get(str(code).upper()) or 0)
         except (TypeError, ValueError):
             seeded = 0
-        if seeded:
-            return seeded
-        return self._adult_ave_index().get(str(code).upper())
+        return seeded or None
 
-    def _adult_ave_meta(self, code):
-        """The full AVEntertainments record for a number, or None.
+    def _adult_ave_pro_candidates(self, code):
+        """Every known product-id candidate for a number, best first.
 
-        One source for the whole record — title, actors, date,
-        studio, series, tags, synopsis — instead of stitching fields
-        from several places (feng's rule, 2026-11-29). The parsed
-        page's own product code must equal the requested number, or
-        the record is rejected wholesale.
+        The state seed leads (it is the freshest record); the
+        bundled offline index follows as a distinct second
+        candidate. Until v0.9.116 the seed shadowed the index
+        unconditionally, so one stale or mistyped seed disabled
+        the AVE route for that number forever — the detail page's
+        own code check is the hard fact, so a wrong candidate can
+        only be rejected once more, never mis-accepted (audit
+        finding 13).
         """
-        pro = self._adult_ave_pro(code)
-        if not pro:
-            return None
+        candidates = []
+        seeded = self._adult_ave_pro_seeded(code)
+        if seeded:
+            candidates.append(seeded)
+        indexed = self._adult_ave_index().get(str(code).upper())
+        if indexed and indexed not in candidates:
+            candidates.append(indexed)
+        return candidates
+
+    def _adult_ave_pro(self, code):
+        """The preferred AVEntertainments product id for a number.
+
+        The first candidate (state seed, else bundled index);
+        absence simply means the metadata route is skipped — the
+        jacket route above needs no mapping.
+        """
+        candidates = self._adult_ave_pro_candidates(code)
+        return candidates[0] if candidates else None
+
+    def _adult_ave_fetch(self, pro):
+        """Fetch one AVE detail page by product id.
+
+        Returns (html, verdict): "ok" with the page text, or a
+        failure verdict classified by what the failure says about
+        the id itself — "not_found" when a route reached the site
+        and it answered 404 (the id is not on the site), "http"
+        when the site answered some other non-200 status (a
+        site-level answer, not an id-level one), "network" when
+        every route raised before any answer arrived.
+        """
         url = ("https://www.aventertainments.com/dvd/detail"
                f"?pro={pro}&lang=2&cat=31")
-        html = None
+        saw_404 = False
+        saw_response = False
         for proxies in (None, self._dmm_proxies()):
             try:
                 resp = self._jdb_request(
@@ -427,19 +526,74 @@ class AdultScrapeMixin:
                     proxies=proxies)
             except Exception:
                 continue
-            if getattr(resp, "status_code", 0) == 200:
+            status = getattr(resp, "status_code", 0)
+            if status == 200:
                 raw = getattr(resp, "content", b"") or b""
                 if raw:
-                    html = raw.decode("utf-8", "replace")
-                    break
-        if not html:
-            return None
-        meta = parse_ave_detail(html)
-        if not meta or str(meta.get("code") or "").upper() \
-                != str(code).upper():
-            return None
-        meta.pop("code", None)
-        return meta
+                    return raw.decode("utf-8", "replace"), "ok"
+            saw_response = True
+            if status == 404:
+                saw_404 = True
+        if saw_404:
+            return None, "not_found"
+        if saw_response:
+            return None, "http"
+        return None, "network"
+
+    def _adult_ave_try(self, pro, code):
+        """One candidate id against the detail page's hard check.
+
+        Returns (meta, verdict): "ok" when the parsed page's own
+        product code equals the requested number; "wrong" when the
+        id itself is impeached — the page parsed to a different
+        number, carried no parseable record, or the site 404'd it
+        — so the next candidate deserves its one try; "blocked"
+        when the failure is site/transport-level (non-404 HTTP
+        answer, or no answer at all) and says nothing about the
+        id, so burning the second candidate on it would only hit
+        the same wall.
+        """
+        html, verdict = self._adult_ave_fetch(pro)
+        if verdict == "ok":
+            meta = parse_ave_detail(html)
+            if meta and str(meta.get("code") or "").upper() \
+                    == str(code).upper():
+                meta.pop("code", None)
+                return meta, "ok"
+            return None, "wrong"
+        if verdict == "not_found":
+            return None, "wrong"
+        return None, "blocked"
+
+    def _adult_ave_meta(self, code):
+        """The full AVEntertainments record for a number, or None.
+
+        One source for the whole record — title, actors, date,
+        studio, series, tags, synopsis — instead of stitching fields
+        from several places (feng's rule, 2026-11-29). The parsed
+        page's own product code must equal the requested number, or
+        the record is rejected wholesale. Each known candidate id
+        (state seed, then bundled index) gets exactly one try when
+        the previous one is impeached by the page itself; the
+        winning id is written back into the state seed, so a stale
+        seed heals and the next lookup goes straight to the right
+        id (audit finding 13).
+        """
+        key = str(code).upper()
+        for pro in self._adult_ave_pro_candidates(code):
+            meta, verdict = self._adult_ave_try(pro, code)
+            if verdict == "ok":
+                if self._adult_ave_pro_seeded(code) != pro:
+                    mapping = self._state.setdefault(
+                        "adult_ave_pro", {})
+                    mapping[key] = pro
+                    logger.info(
+                        f"浣熊 AVE 编号自愈 {key}: 已验证编号 {pro} "
+                        "种入状态")
+                return meta
+            if verdict == "blocked":
+                return None
+        return None
 
     def _adult_write_nfos(self, lib_dir, stems, nfo_text):
         """Write the metadata as <video stem>.nfo next to each video.
@@ -510,12 +664,13 @@ class AdultScrapeMixin:
         # 遍、海报管线跑第二遍；标记缺席（预置失败或非整理路径）
         # 时照常走完整管线。poster_source 已由预置时写入 meta。
         cover_done = bool(meta.pop("_cover_done", False))
-        cover = None
-        if meta.get("cover") and not cover_done:
-            cover = self._adult_fetch_cover(meta["cover"])
-        if cover and stems:
+        if meta.get("cover") and not cover_done and stems:
+            # 只把封面 URL 交给管线（审计 发现11）：JavDB 封面在
+            # 管线内惰性下载，DMM pl / AVE 命中时根本不下载；真
+            # 需要时下载失败照旧抛错中止本次落盘，与原先在管线
+            # 外预下载失败的语义一致。
             meta["poster_source"] = self._adult_place_cover_images(
-                stems, cover, code=code)
+                stems, meta["cover"], code=code)
             legacy = os.path.join(lib_dir, "folder.jpg")
             if os.path.lexists(legacy):
                 try:
@@ -546,28 +701,40 @@ class AdultScrapeMixin:
                     f"演员 {'、'.join((meta.get('actors') or [])[:5])}")
         return "ok"
 
-    def _adult_actor_avatar_url(self, actor):
+    def _adult_search_actors(self, actor):
+        """One JavDB actor search, result shared by both pickers
+        （审计 发现2）. Returns the raw actors list, or None when
+        the search could not run or failed."""
+        if not actor:
+            return None
+        client = self._adult_direct_client()
+        if client is None:
+            return None
+        self._adult_api_gate(getattr(self, "_adult_current_user", None))
+        try:
+            return client.search_actors(actor)
+        except JavDBError:
+            return None
+
+    def _adult_actor_avatar_url(self, actor, actors=None):
         """JavDB avatar URL for an actor name, via the current
         rotation account's actor search. Any failure returns
         None: a missing poster must never sink the fallback NFO.
-        """
+        actors 是调用方已搜好的结果（兜底流程一次搜索两处共用），
+        传入时不再重复搜索。"""
         if not actor:
             return None
-        client = self._adult_direct_client()
-        if client is None:
-            return None
-        self._adult_api_gate(getattr(self, "_adult_current_user", None))
-        try:
-            actors = client.search_actors(actor)
-        except JavDBError:
-            return None
+        if actors is None:
+            actors = self._adult_search_actors(actor)
+            if actors is None:
+                return None
         return pick_actor_avatar(actors, actor)
 
-    def _adult_actor_titles(self, actor):
+    def _adult_actor_titles(self, actor, actors=None):
         """(code, cover_url) pairs for an actor's best-known
         titles, hit-sorted, via the current rotation account's
         actor search + filmography. Any failure returns an
-        empty list."""
+        empty list. actors 传入时复用已有搜索结果，不再重搜。"""
         if not actor:
             return []
         client = self._adult_direct_client()
@@ -575,7 +742,9 @@ class AdultScrapeMixin:
             return []
         self._adult_api_gate(getattr(self, "_adult_current_user", None))
         try:
-            actor_id = pick_actor_id(client.search_actors(actor), actor)
+            if actors is None:
+                actors = client.search_actors(actor)
+            actor_id = pick_actor_id(actors, actor)
             if not actor_id:
                 return []
             movies = client.actor_movies(actor_id, limit=8)
@@ -687,12 +856,19 @@ class AdultScrapeMixin:
             # the NFO thumb.
             pooled = self._adult_pool_avatar(actor) if actor else None
             url = None
+            actors = None
             if actor and not pooled:
-                url = self._adult_actor_avatar_url(actor)
+                # 一次演员搜索喂两个 picker（审计 发现2）：头像
+                # URL 与借封面的代表作列表此前各搜一遍，白白翻倍
+                # 消耗被限速/封停过的账号请求配额。搜索失败时
+                # actors 保持 None，借封面路径按原语义自行重试。
+                actors = self._adult_search_actors(actor)
+                if actors is not None:
+                    url = self._adult_actor_avatar_url(actor, actors=actors)
             if url:
                 fb["actor_avatars"] = {actor: url}
             if actor and self._adult_fallback_cover_poster(
-                    actor, code, lib_dir, stems):
+                    actor, code, lib_dir, stems, actors=actors):
                 poster_source = "actor-cover"
             elif url and self._adult_fallback_poster(url, lib_dir,
                                                       stems):

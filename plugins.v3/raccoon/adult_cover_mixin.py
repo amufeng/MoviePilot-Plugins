@@ -69,6 +69,11 @@ class AdultCoverMixin:
             for proxies in (self._dmm_proxies(), None):
                 try:
                     data = self._fetch_cover(url, proxies=proxies)
+                except CoverFetchError as exc:
+                    if exc.status == 404:
+                        break  # the origin's own 404: this cid does not
+                        # exist — the other route would only re-ask it
+                    continue
                 except Exception:
                     continue
                 if gate(data):
@@ -91,6 +96,11 @@ class AdultCoverMixin:
             for proxies in (None, self._dmm_proxies()):
                 try:
                     data = self._fetch_cover(url, proxies=proxies)
+                except CoverFetchError as exc:
+                    if exc.status == 404:
+                        break  # the origin's own 404 for this host —
+                        # re-asking it over the other route cannot help
+                    continue
                 except Exception:
                     continue
                 if jacket_acceptable(data):
@@ -182,7 +192,7 @@ class AdultCoverMixin:
                     pass
         return thumbs
 
-    def _adult_place_cover_images(self, stems, cover_bytes, code=None):
+    def _adult_place_cover_images(self, stems, cover_url, code=None):
         """Place the two cover images for each video stem.
 
         <stem>-poster.jpg is the portrait poster Feiniu reads;
@@ -206,10 +216,18 @@ class AdultCoverMixin:
         "asis", "original", with a "-redo" suffix when the face
         check forced a rebuild), recorded on the entry for later
         diagnosis.
+
+        The JavDB cover arrives as its URL, not its bytes, and is
+        downloaded lazily at the first branch that actually needs
+        it （审计 发现11）: beside a ready-made DMM portrait it is
+        the backdrop, and when no higher source has the title it is
+        the crop source and backdrop. On the DMM-pl and AVE branches
+        the bytes are never used at all — callers used to download
+        them up front and throw them away. A lazy download failure
+        raises exactly as the old up-front download did, before any
+        file is written.
         """
         poster_bytes = None
-        backdrop_bytes = cover_bytes
-        crop_bytes = cover_bytes
         source = "crop"
         hi_jacket = None
         if code:
@@ -224,16 +242,19 @@ class AdultCoverMixin:
                     hi_jacket = self._adult_dmm_image(code, "pl")
                 except Exception:
                     hi_jacket = None
-                if hi_jacket is not None:
-                    backdrop_bytes = crop_bytes = hi_jacket
         ave_jacket = None
         if poster_bytes is None and hi_jacket is None and code:
             try:
                 ave_jacket = self._adult_ave_jacket(code)
             except Exception:
                 ave_jacket = None
-            if ave_jacket is not None:
-                backdrop_bytes = crop_bytes = ave_jacket
+        if hi_jacket is not None:
+            backdrop_bytes = crop_bytes = hi_jacket
+        elif ave_jacket is not None:
+            backdrop_bytes = crop_bytes = ave_jacket
+        else:
+            backdrop_bytes = crop_bytes = self._adult_fetch_cover(
+                cover_url)
         if poster_bytes is None:
             faces = detect_faces(crop_bytes)
             poster_bytes, source = build_poster(crop_bytes, code,
@@ -329,10 +350,17 @@ class AdultCoverMixin:
         """Best jacket bytes for a borrowed cover.
 
         DMM's jacket first, at a relaxed size gate: older titles
-        ship 800px jackets, below the main pipeline's 1200px gate,
-        but still far above the filmography list's thumbnail. Then
-        the title's full JavDB jacket from its detail record, then
-        the filmography cover as a last resort. None when nothing
+        ship 800px jackets, below the main pipeline's 1200px
+        gate. Then the filmography cover_url: it is already in
+        hand from the actor's title list and measures 800px in
+        practice — comfortably past the borrowed-cover portrait
+        gate downstream (face-union window at least 200px wide;
+        production sampling: 6 of 8 straight through, zero size
+        rejections) — so it no longer sits behind a full JavDB
+        scrape of the candidate （审计 发现10）. The scrape is
+        the last resort, run under the scrape pass's accounting
+        discipline via _adult_borrowed_scrape. Each source's
+        failure falls through to the next; None when nothing
         fetchable.
         """
         for candidate in dmm_cid_candidates(code) or []:
@@ -340,21 +368,30 @@ class AdultCoverMixin:
             for proxies in (self._dmm_proxies(), None):
                 try:
                     data = self._fetch_cover(url, proxies=proxies)
+                except CoverFetchError as exc:
+                    if exc.status == 404:
+                        break  # origin 404: no such cid on either route
+                    continue
                 except Exception:
                     continue
                 if data and self._image_width(data) >= 700:
                     return data
                 break  # fetched but too small — no proxy retry
-        try:
-            meta = self._adult_scrape(code)
-        except Exception:
-            meta = None
-        if meta and meta.get("cover"):
-            data = self._adult_fetch_cover(meta["cover"])
+        if cover_url:
+            try:
+                data = self._adult_fetch_cover(cover_url)
+            except Exception:
+                data = None
             if data:
                 return data
-        if cover_url:
-            return self._adult_fetch_cover(cover_url)
+        meta = self._adult_borrowed_scrape(code)
+        if meta and meta.get("cover"):
+            try:
+                data = self._adult_fetch_cover(meta["cover"])
+            except Exception:
+                data = None
+            if data:
+                return data
         return None
 
     @staticmethod
@@ -368,12 +405,14 @@ class AdultCoverMixin:
             return 0
 
     def _adult_fallback_cover_poster(self, actor, own_code, lib_dir,
-                                     stems):
+                                     stems, actors=None):
         """Borrow the lead actor's best-known cover as a poster.
 
         Walks the actor's hit-sorted titles; for each, takes the
-        high-resolution DMM jacket when reachable, else the JavDB
-        jacket, and crops a tight portrait around her face. Only a
+        high-resolution DMM jacket when reachable, else the
+        title-list cover already in hand, else the JavDB detail
+        jacket (full scrape, last resort), and crops a tight
+        portrait around her face. Only a
         face-verified crop ships — a fixed crop of someone else's
         cover could frame a back-cover still or a title block — and
         the finished poster must still contain a face (the same
@@ -382,7 +421,7 @@ class AdultCoverMixin:
         another title's artwork, so it is never placed as-is.
         Returns True when a poster was written.
         """
-        for code, cover_url in self._adult_actor_titles(actor)[:5]:
+        for code, cover_url in self._adult_actor_titles(actor, actors=actors)[:5]:
             if code.upper() == str(own_code or "").upper():
                 continue
             jacket = self._adult_borrowed_jacket(code, cover_url)

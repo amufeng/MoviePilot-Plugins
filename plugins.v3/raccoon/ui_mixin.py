@@ -225,6 +225,124 @@ class UIMixin:
                     font-size: .8rem;
                     color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
                 }
+                /* ---- 待删清单卡片（v0.9.101）：有待批准项时才出现 ---- */
+                .raccoon-approval {
+                    border: 1px solid rgba(255,159,10,.5);
+                    border-radius: 10px;
+                    padding: 12px 14px;
+                }
+                .raccoon-approval__head {
+                    font-size: .98rem;
+                    font-weight: 700;
+                }
+                .raccoon-approval__sub {
+                    margin-top: 3px;
+                    font-size: .78rem;
+                    color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+                }
+                .raccoon-approval__item {
+                    padding: 7px 0;
+                    border-bottom: 1px solid rgba(var(--v-theme-on-surface), .06);
+                }
+                .raccoon-approval__itemhead {
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
+                }
+                .raccoon-approval__name {
+                    flex: 1 1 auto;
+                    min-width: 0;
+                    font-size: .86rem;
+                    font-weight: 600;
+                    white-space: nowrap;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                }
+                .raccoon-approval__tag {
+                    flex: none;
+                    padding: 1px 8px;
+                    border-radius: 999px;
+                    background: rgba(255,159,10,.15);
+                    font-size: .68rem;
+                    font-weight: 600;
+                    line-height: 1.5;
+                    white-space: nowrap;
+                }
+                /* 洗版双行对比（v0.9.105）：新版/旧版两行共用
+                   同一套列——行首标、制作组、源、分辨率、编码、
+                   特性标记、体积、判定标记，同类标签上下落在同一列；
+                   缺的类留空列不错位。格内允许换行，整体不横向
+                   溢出（窄屏靠 minmax(0,…) 收列）。字幕不单独
+                   成列（v0.9.106），特效字幕归特性列。 */
+                .raccoon-approval__genrow {
+                    display: grid;
+                    grid-template-columns: 2em minmax(0, 1.1fr)
+                        minmax(0, 1fr) minmax(0, .9fr) minmax(0, 1.25fr)
+                        minmax(0, 1.5fr) minmax(0, .95fr)
+                        auto;
+                    gap: 4px;
+                    align-items: start;
+                    margin-top: 3px;
+                }
+                .raccoon-approval__genlabel {
+                    font-size: .72rem;
+                    font-weight: 700;
+                    line-height: 1.7;
+                }
+                .raccoon-approval__gencell {
+                    display: flex;
+                    flex-wrap: wrap;
+                    gap: 3px;
+                    min-width: 0;
+                }
+                .raccoon-approval__gencolhead {
+                    font-size: .62rem;
+                    line-height: 1.7;
+                    color: rgba(var(--v-theme-on-surface), .45);
+                    white-space: nowrap;
+                    overflow: hidden;
+                }
+                .raccoon-approval__chip {
+                    padding: 0 6px;
+                    border-radius: 999px;
+                    background: rgba(var(--v-theme-on-surface), .08);
+                    font-size: .68rem;
+                    line-height: 1.6;
+                    white-space: normal;
+                    overflow-wrap: break-word;
+                }
+                .raccoon-approval__gensize {
+                    font-size: .72rem;
+                    line-height: 1.7;
+                    color: rgba(var(--v-theme-on-surface), .52);
+                    white-space: nowrap;
+                }
+                .raccoon-approval__size {
+                    flex: none;
+                    font-size: .72rem;
+                    color: rgba(var(--v-theme-on-surface), .52);
+                    white-space: nowrap;
+                }
+                /* 洗版判定标记（v0.9.107）：输家行「将删除」
+                   红字、赢家行「保留」灰字，只展示判定结果，
+                   不给逐条操作。 */
+                .raccoon-approval__genmark {
+                    font-size: .72rem;
+                    font-weight: 700;
+                    line-height: 1.7;
+                    white-space: nowrap;
+                }
+                .raccoon-approval__genmark--del {
+                    color: rgb(var(--v-theme-error));
+                }
+                .raccoon-approval__genmark--keep {
+                    color: rgba(var(--v-theme-on-surface), .52);
+                }
+                .raccoon-approval__actions {
+                    display: flex;
+                    gap: 8px;
+                    margin-top: 12px;
+                }
                 .raccoon-nums {
                     display: flex;
                     gap: 6px;
@@ -349,7 +467,7 @@ class UIMixin:
         feng 指示去掉顶部当前姿态，v0.9.55 再去掉总开关组——
         设置页不加东西、不与简介页内容重复）：分组依次为基本设置
         → 删片联动 → 成人整理 → 删除策略；参数紧跟所属功能，
-        动作与确认码相邻；长说明沉到底部备注栏（v0.9.78 起一主题
+        动作紧跟所属功能；长说明沉到底部备注栏（v0.9.78 起一主题
         一条、带小标题），控件旁不挂说明。成人组与删除策略组各收进单个
         VRow（App 渲染器把每个 VRow 各画一个面板）。"""
 
@@ -460,17 +578,11 @@ class UIMixin:
             # VRow 各画一个面板，整组只能一行、扁平 VCol 自然换行）。
             title("成人整理"),
             row(*_adult_cols),
-            # 删除策略：自动删除在前，执行/放弃各自与确认码同行，
-            # 整组一个 VRow。
+            # 删除策略：只剩自动删除一个开关（v0.9.101 起待删批准
+            # 搬到简介页顶部的待删清单卡片，设置页不再填码）。
             title("删除策略"),
             row(col([sw("auto_delete", "自动删除")], md=3),
-                col([], md=9),
-                col([sw("approve_deletes_once", "执行待删清单",
-                        disabled="{{ auto_delete }}")], md=4),
-                col([tf("approve_confirmation", "待删清单确认码")], md=8),
-                col([sw("reject_deletes_once", "放弃待删清单",
-                        disabled="{{ auto_delete }}")], md=4),
-                col([tf("reject_confirmation", "驳回确认码")], md=8)),
+                col([], md=9)),
             # 备注栏沉底（v0.9.78 按 feng 指示结构化：一主题一条、
             # 带小标题，不再把几段话并成一堵墙）：info 讲规则，
             # warning 讲风险与隐私。
@@ -508,12 +620,14 @@ class UIMixin:
                   "账号和密码明文保存在 MP 的插件配置里，"
                   "能打开 MP 设置页或数据库的人都能看到，"
                   "请不要用与其他服务相同的密码，建议用专门的小号。"),
-            alert("warning", "删除策略与确认码",
+            alert("warning", "删除策略",
                   "自动删除开启时，到期的联动删除直接执行；关闭时先进待删清单，"
-                  "等你批准。确认码是当前待删清单的指纹，随「待删清单」通知一起发给你："
-                  "把码原样填进对应栏，再打开执行或放弃开关保存即可，"
-                  "执行和放弃用同一个码；清单只要有增减，旧码立刻失效、什么都不会执行，"
-                  "新通知会带新码。放弃后，同类动作 30 天内不再重复进清单。"
+                  "等你批准：打开插件简介页，顶部的待删清单卡片会逐条列出"
+                  "片名和大小，洗版换代条目按 MP 洗版优先级判定删哪一版"
+                  "（输家行标「将删除」），看清后点「一键删除」整批执行、"
+                  "或点「取消」整批不删。"
+                  "清单在打开页面后有增减的，旧页面上的批准不会生效，"
+                  "刷新页面重新查看即可。取消后，同类动作 30 天内不再重复进清单。"
                   "试运行打开时，所有任务只报告不动手。"),
         ]}
 
@@ -521,8 +635,6 @@ class UIMixin:
             "enabled": False, "dry_run": True, "auto_delete": False, "notify": True,
             "sync_delete_enabled": True, "sweep_enabled": True,
             "delete_delay_minutes": 60,
-            "approve_deletes_once": False, "approve_confirmation": "",
-            "reject_deletes_once": False, "reject_confirmation": "",
             "video_directory": "", "music_directory": "",
             "music_enabled": False,
             "adult_directory": "",
@@ -821,7 +933,208 @@ class UIMixin:
                  {"component": "div", "text": text},
              ]} for tile, text in about_lines]
 
-        blocks = [hero, nums,
+        # ---- 待删清单卡片（v0.9.101 起） ----
+        # 声明式页面没有可开关的弹窗（全量已装插件里 VDialog 只在
+        # 表单里靠 model 翻转用过，get_page 无此机制），故清单与
+        # 批准/取消按钮直接长在卡片里：页面打开时算好清单指纹、
+        # 随按钮带回，接口复核一致才执行（见 linkage 的
+        # _approval_view / api_approve_deletes）。
+        # v0.9.107（feng 拍板）：回退到整批「一键删除」+「取消」
+        # 两个按钮，不再要求逐条确认——v0.9.103 的「本次不删」
+        # 暂缓区、v0.9.105 的逐条「删除新版/删除旧版」按钮全部
+        # 下线。洗版换代条目保留新版/旧版双行标签网格作信息
+        # 展示，并按洗版判定（v0.9.108 起与 MP 规则组同源打
+        # 分，见 releaseinfo.compare_by_rule_group）给输家行
+        # 打「将删除」、赢家行打「保留」标记；一键删除时洗版
+        # 条目按判定删输家，其余条目照旧删。
+        approval_block = None
+        if n_pending:
+            view = self._approval_view()
+            digest = view["confirmation"]
+
+            def _api_btn(text, path, params, variant, color=None):
+                props = {"variant": variant}
+                if color:
+                    props["color"] = color
+                return {"component": "VBtn", "props": props, "text": text,
+                        "events": {"click": {
+                            "api": f"plugin/{self.__class__.__name__}{path}",
+                            "method": "post",
+                            "params": params}}}
+
+            def _approval_btn(text, path, variant, color=None):
+                return _api_btn(text, path, {"confirmation": digest},
+                                variant, color)
+
+            def _item_node(it):
+                # 身份只靠名称行（类型 · 片名 + 场景标签）认：
+                # 完整原始路径不许印上卡片（v0.9.106，feng 定
+                # 「类似信息肯定是有问题的，直接删掉」）。体积
+                # 洗版条目在网格体积列里；非洗版条目并进名称
+                # 行尾一枚简洁计数，不再单开路径行。条目级不给
+                # 任何按钮（v0.9.107）：整批只有卡片底部两个
+                # 按钮。
+                head = [
+                    {"component": "div",
+                     "props": {"class": "raccoon-approval__name"},
+                     "text": f"{it['kind_label']} · {it['name']}"},
+                    {"component": "span",
+                     "props": {"class": "raccoon-approval__tag"},
+                     "text": it["scene"]},
+                ]
+                gen = it.get("gen")
+                if not gen and it["size"]:
+                    head.append({"component": "span",
+                                 "props": {"class":
+                                           "raccoon-approval__size"},
+                                 "text": f"{it['size'] / 1e9:.2f} GB"})
+                content = [
+                    {"component": "div",
+                     "props": {"class": "raccoon-approval__itemhead"},
+                     "content": head},
+                ]
+                if gen:
+                    # 洗版换代双行标签对比（v0.9.105，v0.9.107
+                    # 改判定标记）：新版一行、旧版一行，共用同一
+                    # 套列（列头行标明类型），发布名解析出的标签
+                    # 按类型落列成 chip——有什么显示什么，缺的类
+                    # 留空列、上下不错位，一眼能对着比。体积在
+                    # 倒数第二列；最后一列是判定标记（v0.9.107）：
+                    # 按 MP 洗版优先级逐维比较的判定结果——赢家
+                    # 行标「保留」、输家行标「将删除」，只展示、
+                    # 不给操作（删哪一版由判定说了算，一键删除
+                    # 时照判定执行）。疑似降级不再单独挂徽片：
+                    # 判定标记就是结论，两套标记不许打架。
+                    def _gen_cell(chips):
+                        return {"component": "div",
+                                "props": {"class":
+                                          "raccoon-approval__gencell"},
+                                "content": [
+                                    {"component": "span",
+                                     "props": {"class":
+                                               "raccoon-approval__chip"},
+                                     "text": chip}
+                                    for chip in chips if chip]}
+
+                    def _gen_cols_cells(cols):
+                        cols = cols or {}
+                        return [
+                            _gen_cell([cols.get("group")]),
+                            _gen_cell([cols.get("source")]),
+                            _gen_cell([cols.get("resolution")]),
+                            _gen_cell([cols.get("codec"),
+                                       cols.get("bitrate")]),
+                            _gen_cell(cols.get("features")),
+                        ]
+
+                    def _gen_mark(winner_side):
+                        if winner_side:
+                            return {"component": "span",
+                                    "props": {"class":
+                                              "raccoon-approval__genmark "
+                                              "raccoon-approval__genmark--keep"},
+                                    "text": "保留"}
+                        return {"component": "span",
+                                "props": {"class":
+                                          "raccoon-approval__genmark "
+                                          "raccoon-approval__genmark--del"},
+                                "text": "将删除"}
+
+                    def _gen_row(label, cols, size, winner_side):
+                        row = [{"component": "span",
+                                "props": {"class":
+                                          "raccoon-approval__genlabel"},
+                                "text": label}]
+                        row += _gen_cols_cells(cols)
+                        row.append(
+                            {"component": "span",
+                             "props": {"class":
+                                       "raccoon-approval__gensize"},
+                             "text": (f"{size / 1e9:.1f} GB"
+                                      if size else "")})
+                        row.append(
+                            {"component": "div",
+                             "props": {"class":
+                                       "raccoon-approval__gencell"},
+                             "content": [_gen_mark(winner_side)]})
+                        return {"component": "div",
+                                "props": {"class":
+                                          "raccoon-approval__genrow"},
+                                "content": row}
+
+                    head_row = [{"component": "span",
+                                 "props": {"class":
+                                           "raccoon-approval__genlabel"},
+                                 "text": ""}]
+                    for head in ("制作组", "源", "分辨率", "编码",
+                                 "特性"):
+                        head_row.append(
+                            {"component": "div",
+                             "props": {"class":
+                                       "raccoon-approval__gencolhead"},
+                             "text": head})
+                    head_row.append(
+                        {"component": "span",
+                         "props": {"class":
+                                   "raccoon-approval__gencolhead"},
+                         "text": "体积"})
+                    head_row.append(
+                        {"component": "div",
+                         "props": {"class":
+                                   "raccoon-approval__gencell"},
+                         "content": []})
+                    content.append(
+                        {"component": "div",
+                         "props": {"class": "raccoon-approval__genrow"},
+                         "content": head_row})
+                    verdict = gen.get("verdict") or {}
+                    new_wins = verdict.get("winner") != "old"
+                    content.append(_gen_row(
+                        "新版", gen.get("new_cols"),
+                        gen.get("new_size"), new_wins))
+                    content.append(_gen_row(
+                        "旧版", gen.get("old_cols"),
+                        gen.get("old_size"), not new_wins))
+                return {"component": "div",
+                        "props": {"class": "raccoon-approval__item"},
+                        "content": content}
+
+            card_content = []
+            if view["count"]:
+                card_content += [
+                    {"component": "div",
+                     "props": {"class": "raccoon-approval__head"},
+                     "text": f"待删清单 · {view['count']} 项等你批准"},
+                    {"component": "div",
+                     "props": {"class": "raccoon-approval__sub"},
+                     "text": (f"文件 {view['files']} 个共 "
+                              f"{view['total_size'] / 1e9:.2f} GB · "
+                              f"种子记录 {view['records']} 条 · "
+                              "洗版换代条目已按 MP 洗版优先级逐维"
+                              "判定：标「将删除」的一版会被删、标"
+                              "「保留」的一版留下；点「一键删除」"
+                              "整批执行，删了不能恢复；点「取消」"
+                              "整批不删")},
+                ]
+                for it in view["items"]:
+                    card_content.append(_item_node(it))
+                card_content.append(
+                    {"component": "div",
+                     "props": {"class": "raccoon-approval__actions"},
+                     "content": [
+                         _approval_btn("一键删除", "/relay_approve_deletes",
+                                       "flat", "error"),
+                         _approval_btn("取消", "/relay_reject_deletes",
+                                       "tonal"),
+                     ]})
+            approval_block = {
+                "component": "div", "props": {"class": "raccoon-approval"},
+                "content": card_content}
+
+        blocks = [hero]
+        if approval_block is not None:
+            blocks.append(approval_block)
+        blocks += [nums,
                   {"component": "div", "props": {"class": "raccoon-feed-title"},
                    "text": "最近动态"},
                   {"component": "div", "content": feed_nodes},

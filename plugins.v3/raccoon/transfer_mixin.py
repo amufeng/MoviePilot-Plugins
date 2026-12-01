@@ -150,6 +150,89 @@ class TransferMixin:
             logger.warning(f"浣熊 文件清单核验未完成: {e!r}")
             return "unknown", 0, 0, []
 
+    def _check_file_map_both(self, root, files):
+        """一次遍历同时产出两组计数（审计 发现3）：严格口径（普通
+        文件且大小须符）与宽松口径（只数普通文件存在性）。此前
+        _check_sweep_source 对同一颗种子先严格再宽松各走一遍全量
+        清单——API 重拉 + 磁盘重走，且两遍来自不同瞬间，大小结论
+        与存在结论可能自相矛盾。合并后判定依据取同一快照，反而
+        更严。语义与 _check_file_map 逐项对齐：任一文件缺大小时
+        严格口径按「缺少文件大小」判 unknown（宽松口径不受影响）；
+        路径含符号链接、父目录不可达、根目录在核验期间被替换等
+        结构性异常两组同时 unknown（fail-closed 不变）。"""
+        import stat
+        try:
+            files = self._validate_file_entries(files)
+            if not root or not os.path.isabs(str(root)):
+                raise SafetyError("保存根目录无效")
+            root = os.path.abspath(str(root))
+            if os.path.normcase(os.path.realpath(root)) != os.path.normcase(root):
+                raise SafetyError("保存根目录含符号链接或路径别名")
+            root_stat = os.lstat(root)
+            if not stat.S_ISDIR(root_stat.st_mode) or not os.access(root, os.R_OK | os.X_OK):
+                raise SafetyError("保存根目录不存在或不可访问")
+            with os.scandir(root) as entries:
+                next(entries, None)  # A failed/missing mount is not proof of absent content.
+            strict_present, loose_present = 0, 0
+            strict_missing, loose_missing = [], []
+            strict_broken = False
+            for rel, length in files:
+                if length is None:
+                    strict_broken = True
+                current = root
+                exists = False
+                size = None
+                parts = rel.split("/")
+                for index, part in enumerate(parts):
+                    current = os.path.join(current, part)
+                    try:
+                        st = os.lstat(current)
+                    except FileNotFoundError:
+                        break
+                    if stat.S_ISLNK(st.st_mode):
+                        raise SafetyError("当前文件路径包含符号链接")
+                    if index < len(parts) - 1:
+                        if not stat.S_ISDIR(st.st_mode) or not os.access(current, os.R_OK | os.X_OK):
+                            raise SafetyError("当前文件父目录不可访问")
+                    elif not stat.S_ISREG(st.st_mode):
+                        raise SafetyError("当前文件不是普通文件")
+                    else:
+                        exists = True
+                        size = st.st_size
+                if exists:
+                    loose_present += 1
+                    if length is not None and size == length:
+                        strict_present += 1
+                    else:
+                        strict_missing.append(rel)
+                else:
+                    loose_missing.append(rel)
+                    strict_missing.append(rel)
+            after = os.lstat(root)
+            if (after.st_dev, after.st_ino) != (root_stat.st_dev, root_stat.st_ino):
+                raise SafetyError("核验期间保存根目录发生变化")
+            total = len(files)
+            if strict_broken:
+                strict = ("unknown", 0, 0, [])
+            else:
+                strict = ("ok" if strict_present == total else "incomplete",
+                          strict_present, total, strict_missing[:5])
+            loose = ("ok" if loose_present == total else "incomplete",
+                     loose_present, total, loose_missing[:5])
+            return strict, loose
+        except Exception as e:
+            logger.warning(f"浣熊 文件清单核验未完成: {e!r}")
+            return ("unknown", 0, 0, []), ("unknown", 0, 0, [])
+
+    def _current_file_check_both(self, inst, torrent, kind=None):
+        """_current_file_check 的双口径版：文件映射只拉一次，
+        返回 (严格结果, 宽松结果)，形状同 _current_file_check。"""
+        try:
+            root, files = self._current_file_map(inst, torrent, kind=kind)
+            return self._check_file_map_both(root, files)
+        except Exception:
+            return ("unknown", 0, 0, []), ("unknown", 0, 0, [])
+
     def _current_file_check(self, inst, torrent, strict_size=True, kind=None):
         """Return (ok/incomplete/unknown, present, total, missing[:5]) for current names.
 
@@ -266,13 +349,24 @@ class TransferMixin:
         st = TransferMixin._tget(t, "status", "state", default="")
         return st in (1, 2) or any(word in str(st).lower() for word in ("check", "verifying"))
 
-    def _request_sweep_verify(self, source, name, inst, thash, info, torrent):
+    def _register_sweep_verify(self, info, torrent):
+        """登记校验意图（不落盘）：由调用方负责在发 recheck 之前
+        把意图提交落盘（审计 发现6）。"""
         info["verify"] = self._new_verify_intent(torrent)
-        if not self._save_state():
-            return False
+
+    def _issue_sweep_verify(self, name, inst, thash, info):
+        """发 recheck 并把受理结果写进 intent 的 phase（不落盘）。"""
         result = self._recheck(name, inst, [thash])
         info["verify"]["phase"] = ("pending" if result is True else
                                       "rejected" if result is False else "unknown")
+
+    def _request_sweep_verify(self, source, name, inst, thash, info, torrent):
+        # 单条路径（_check_sweep_source 的存量条目补登记）保持
+        # 原语义：意图先落盘、再发 recheck、phase 再落盘。
+        self._register_sweep_verify(info, torrent)
+        if not self._save_state():
+            return False
+        self._issue_sweep_verify(name, inst, thash, info)
         return self._save_state()
 
     def _check_sweep_source(self, source):
@@ -309,8 +403,13 @@ class TransferMixin:
                     info["status"] = "needs_review"
                     info["review_ts"] = time.time()
                 continue
-            status, present, total, _missing = self._current_file_check(inst, torrent, kind=source)
-            if status == "ok" and total and self._is_tr_verified(torrent):
+            # 严格/宽松两组计数同出一遍遍历、同一快照（审计 发现3）：
+            # 先用严格口径判「校验完成且映射完整」，再用宽松口径判
+            # 「文件是否全不在」，两组结论来自同一时刻的磁盘实况。
+            (strict_status, _sp, strict_total, _sm), \
+                (status, present, total, _missing) = \
+                self._current_file_check_both(inst, torrent, kind=source)
+            if strict_status == "ok" and strict_total and self._is_tr_verified(torrent):
                 self._state.setdefault("verified_ok", {})[f"{source}:{thash}"] = time.time()
                 pending.pop(thash, None)
                 self._audit("sweep_verified_ok", info.get("name"),
@@ -320,8 +419,6 @@ class TransferMixin:
                 if source == "TR":
                     self._call_start(inst, thash, kind=source)
                 continue
-            status, present, total, _missing = self._current_file_check(
-                inst, torrent, strict_size=False, kind=source)
             if status == "unknown" or not total or present:
                 info["status"] = "needs_review"
                 info["review_ts"] = time.time()
@@ -330,7 +427,9 @@ class TransferMixin:
             # Only completed verification AND all CURRENT names absent may queue removal.
             item = {"id": uuid.uuid4().hex, "kind": "record", "source": source,
                     "hash": thash, "name": info.get("name"),
-                    "evidence": f"{source} 已完成校验，磁盘上对应的文件都不在了"}
+                    "evidence": f"{source} 已完成校验，磁盘上对应的文件都不在了",
+                    "reason": f"清死种：{source} 已完成校验，这颗种子的文件在磁盘上已全都不在了，只剩这条种子记录",
+                    "scene": self.SCENE_DEAD_SEED}
             if self._auto_delete:
                 if not self._remove_one_record(thash, info.get("name"), source=source):
                     info["status"] = "needs_review"
@@ -377,8 +476,17 @@ class TransferMixin:
             else:
                 suspect = "error" in state or "missing" in state
                 if not suspect and self._progress100(torrent) == 100:
-                    status, present, total, _missing = self._current_file_check(inst, torrent, strict_size=False, kind=source)
-                    suspect = status == "incomplete" and total > 0 and present == 0
+                    # 发现14（feng 2026-12-01 拍板 7 天方案）：无状态
+                    # 信号的存在性普查走 sweep_clean 7 天抑制——上次
+                    # 普查确认文件在就落戳，戳内跳过普查本身。报错型
+                    # 嫌疑在上一行已判、不经此戳，仍每天必查；戳只
+                    # 决定「今天要不要普查它」，不进删除依据——真要
+                    # 清除仍走 pending_verify 的校验 + 磁盘终核全套。
+                    if now - self._state.get("sweep_clean", {}).get(scoped, 0) >= 7 * 86400:
+                        status, present, total, _missing = self._current_file_check(inst, torrent, strict_size=False, kind=source)
+                        suspect = status == "incomplete" and total > 0 and present == 0
+                        if not suspect and present > 0:
+                            self._state.setdefault("sweep_clean", {})[scoped] = now
             if suspect:
                 candidates.append((thash, torrent))
         # Review 主-7: the day is marked only AFTER every candidate's
@@ -387,12 +495,22 @@ class TransferMixin:
         # candidates for the whole day — the mark was already saved.
         # Candidates already issued are in `pending` and are skipped
         # by the `thash in pending` check on any same-day rescan.
+        # 批量登记（审计 发现6）：先把本批全部候选的 verify intent
+        # 一次性落盘，再统一发 recheck，phase 随轮末与 day_key 一起
+        # 提交——N 条候选不再 2N 次全量提交。intent-before-recheck
+        # 的崩溃安全语义在批次粒度上保留：意图落盘失败就不发任何
+        # recheck、也不标当天已扫；phase 落盘前崩溃时 intent 在、
+        # phase 缺失，_verification_finished 走不到 settle 兜底、
+        # 最终落 needs_review 保留（fail-closed，不会误删）。
         for thash, torrent in candidates:
             info = {"ts": now, "name": self._tget(torrent, "name", "title", default="?"),
                     "source": source}
             pending[thash] = info
-            if not self._request_sweep_verify(source, name, inst, thash, info, torrent):
-                return
+            self._register_sweep_verify(info, torrent)
+        if candidates and not self._save_state():
+            return
+        for thash, torrent in candidates:
+            self._issue_sweep_verify(name, inst, thash, pending[thash])
         self._state[day_key] = today
         if not self._save_state():
             return

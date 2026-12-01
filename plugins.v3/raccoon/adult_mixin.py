@@ -15,7 +15,7 @@ import uuid
 from .adult import adult_code_of
 from .common import (_pass_serialized, _serialized_state, _state_guard,
                      logger)
-from .javdb import JavDBRateLimitError
+from .javdb import JavDBProtocolError, JavDBRateLimitError
 from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
                      safe_remove_file, validate_path, verify_written_file)
 
@@ -71,19 +71,31 @@ class AdultMixin:
         except Exception as e:
             logger.error(f"浣熊 成人模块启动失败: {e}", exc_info=True)
 
-    def _adult_source_manifest(self, name):
+    def _adult_source_scan(self, name):
+        """一次遍历源条目，同时产出清单指纹与文件列表（发现 5）。
+
+        此前同一轮整理对同一源目录走三遍：扫描段算一遍指纹、
+        process 里再算一遍、紧接着为收集 files 再 walk 一遍；三遍
+        之间文件若变动，指纹与 files 还可能来自不同瞬间。现在一
+        遍遍历同时产出两者，扫描段的结果随参数传给 process 复用。
+        指纹的行内容、排序与 sha256 口径逐字不变；严格校验（非
+        普通文件/符号链接即抛）仍在这遍遍历里先行执行。返回
+        (manifest, files)：目录条目的 files 是 walk 顺序的路径
+        列表，单文件条目是 [entry]，空目录是 ("", [])。
+        """
         root = os.path.abspath(os.path.expanduser(self._adult_download_root))
         entry = os.path.join(root, name)
         validate_path(entry, root, include_root=False)
         st = os.lstat(entry)
         if os.path.islink(entry):
             raise SafetyError("成人下载条目不能是符号链接")
+        collected = []
         if os.path.isdir(entry):
             rows = []
-            for directory, dirs, files in os.walk(entry, followlinks=False):
+            for directory, dirs, filenames in os.walk(entry, followlinks=False):
                 validate_path(directory, root, include_root=False)
                 dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(directory, d))]
-                for filename in files:
+                for filename in filenames:
                     if filename.endswith((".!qB", ".parts")):
                         continue
                     path = os.path.join(directory, filename)
@@ -94,20 +106,28 @@ class AdultMixin:
                     rows.append((os.path.relpath(path, entry).replace(os.sep, "/"),
                                  current.st_dev, current.st_ino, current.st_size,
                                  getattr(current, "st_mtime_ns", int(current.st_mtime * 1e9))))
+                    collected.append(path)
         elif os.path.isfile(entry):
             rows = [(name, st.st_dev, st.st_ino, st.st_size,
                      getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))]
+            collected = [entry]
         else:
             raise SafetyError("成人源不是普通文件或目录")
         if not rows:
-            return ""
+            return "", collected
         payload = json.dumps(sorted(rows), ensure_ascii=False, separators=(",", ":"))
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest(), collected
 
-    def _adult_process_entry(self, name):
+    def _adult_source_manifest(self, name):
+        """清单指纹（兼容口）：只取 _adult_source_scan 的指纹部分。"""
+        return self._adult_source_scan(name)[0]
+
+    def _adult_process_entry(self, name, prefetched=None):
         """整理一个条目，返回 (状态, 清单指纹, 番号, 文件数, 刮削预取,
         延迟落盘计划)。计划随返回值显式传递（主-14），不再借实例
-        属性在方法之间接力。"""
+        属性在方法之间接力。prefetched 是整理扫描段同一轮一次遍历
+        的结果 (清单指纹, 文件列表)（发现 5）：给了就直接复用、
+        本方法内不再走源目录；没给（独立调用）才自己扫一遍。"""
         if not self._side_effects_allowed():
             return "blocked", "试运行或安全状态下不执行整理", None, 0, None, []
         dl_root = self._adult_download_root
@@ -117,23 +137,13 @@ class AdultMixin:
         src_entry = os.path.join(dl_root, name)
         try:
             validate_path(src_entry, dl_root, include_root=False)
-            manifest = self._adult_source_manifest(name)
+            if prefetched is not None:
+                manifest, files = prefetched
+            else:
+                manifest, files = self._adult_source_scan(name)
             if not manifest:
                 return "failed", "里面没有文件", None, 0, None, []
             is_dir = os.path.isdir(src_entry)
-            files = []
-            if is_dir:
-                for dp, dirs, fn in os.walk(src_entry, followlinks=False):
-                    validate_path(dp, dl_root, include_root=False)
-                    dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(dp, d))]
-                    for f in fn:
-                        if f.endswith((".!qB", ".parts")):
-                            continue
-                        path = os.path.join(dp, f)
-                        validate_path(path, dl_root, include_root=False)
-                        files.append(path)
-            else:
-                files = [src_entry]
         except (OSError, SafetyError) as exc:
             return "failed", f"成人源路径无法安全读取：{exc}", None, 0, None, []
         if not files:
@@ -273,35 +283,35 @@ class AdultMixin:
         reserved_dests = set()
         if code and resolved is not None:
             reserved_dests.add(os.path.join(dest_dir, code + ".nfo"))
-        if code and resolved and resolved[0] == "meta":
-            cover_bytes = None
+        if code and resolved and resolved[0] == "meta" \
+                and resolved[1].get("cover"):
             try:
-                if resolved[1].get("cover"):
-                    cover_bytes = self._adult_fetch_cover(
-                        resolved[1]["cover"])
-            except Exception:
-                cover_bytes = None
-            if cover_bytes:
-                try:
-                    stems = []
-                    for source in sorted(files):
-                        if os.path.splitext(source)[1].lower() not in self._ADULT_VIDEO_EXTS:
-                            continue
-                        stems.append(os.path.splitext(os.path.join(dest_dir, dest_rels[source]))[0])
-                    poster_source = self._adult_place_cover_images(
-                        stems, cover_bytes, code=code)
-                    # 预置成功：给刮削结论打上封面已备标记，同一轮
-                    # 的落盘步据此跳过第二次封面拉取与海报管线
-                    # （审查 P1-1）；预置失败走不到这里，落盘步
-                    # 照常走完整管线。
-                    resolved[1]["_cover_done"] = True
-                    if poster_source:
-                        resolved[1]["poster_source"] = poster_source
-                    reserved_dests.add(os.path.join(dest_dir, code + ".jpg"))
-                    reserved_dests.add(
-                        os.path.join(dest_dir, code + "-poster.jpg"))
-                except (OSError, SafetyError) as exc:
-                    logger.warning(f"浣熊 成人封面预置失败（不阻塞整理） {name}: {exc}")
+                stems = []
+                for source in sorted(files):
+                    if os.path.splitext(source)[1].lower() not in self._ADULT_VIDEO_EXTS:
+                        continue
+                    stems.append(os.path.splitext(os.path.join(dest_dir, dest_rels[source]))[0])
+                # 只把封面 URL 交给管线（审计 发现11）：JavDB 封面
+                # 在管线内惰性下载——DMM pl 或 AVE 命中时字节根本
+                # 用不上，原先在管线外先全量下载、再整张丢弃。管
+                # 线真需要它时（DMM ps 命中作背景图、全落空作裁切
+                # 源）下载失败抛 JavDBProtocolError，落到下面的
+                # except 里不打封面已备标记，与原先管线外预下载失
+                # 败被吞掉的净效果一致：落盘步照常重试完整管线。
+                poster_source = self._adult_place_cover_images(
+                    stems, resolved[1]["cover"], code=code)
+                # 预置成功：给刮削结论打上封面已备标记，同一轮
+                # 的落盘步据此跳过第二次封面拉取与海报管线
+                # （审查 P1-1）；预置失败走不到这里，落盘步
+                # 照常走完整管线。
+                resolved[1]["_cover_done"] = True
+                if poster_source:
+                    resolved[1]["poster_source"] = poster_source
+                reserved_dests.add(os.path.join(dest_dir, code + ".jpg"))
+                reserved_dests.add(
+                    os.path.join(dest_dir, code + "-poster.jpg"))
+            except (OSError, SafetyError, JavDBProtocolError) as exc:
+                logger.warning(f"浣熊 成人封面预置失败（不阻塞整理） {name}: {exc}")
         links = self._state.setdefault("adult_links", {})
         pending_links = {}
         created_paths = []
@@ -463,15 +473,20 @@ class AdultMixin:
             except OSError:
                 return
             todo = []
+            scanned = {}
             for n in names:
                 try:
-                    manifest = self._adult_source_manifest(n)
+                    # 一次遍历同时拿指纹与文件列表（发现 5）：指纹
+                    # 在这里判「源目录变没变」，文件列表留给 process
+                    # 随参数复用，同一轮不再重走源目录。
+                    scan = self._adult_source_scan(n)
                 except (OSError, SafetyError) as exc:
                     entry = failed.setdefault(n, {"count": 0})
                     entry["count"] = min(int(entry.get("count", 0)) + 1, 12)
                     entry["reason"] = str(exc)[:120]
                     entry["retry_at"] = time.time() + min(300 * (2 ** (entry["count"] - 1)), 86400)
                     continue
+                manifest = scan[0]
                 recorded = done.get(n)
                 retry = float(failed.get(n, {}).get("retry_at", 0) or 0)
                 if recorded and "manifest" not in recorded:
@@ -491,6 +506,7 @@ class AdultMixin:
                 if retry and time.time() < retry:
                     continue
                 todo.append(n)
+                scanned[n] = scan
             results = []
             changed = False
             for name in todo[:limit]:
@@ -512,7 +528,7 @@ class AdultMixin:
                                 self._state["adult_links"].pop(key, None)
                 try:
                     status, manifest, code, nfiles, resolved, deferred = \
-                        self._adult_process_entry(name)
+                        self._adult_process_entry(name, scanned.get(name))
                 except Exception as exc:
                     status, manifest, code, nfiles, resolved, deferred = \
                         "failed", f"整理异常：{exc}", None, 0, None, []
@@ -669,13 +685,16 @@ class AdultMixin:
                     target = pair["dl"]
                     evidence = ("成人库里这份已经删了，成人下载目录里"
                                 "对应的原件跟着删，腾出空间")
+                    scene = self.SCENE_ADULT_LIBRARY_DELETED
                 else:
                     target = pair["lib"]
                     evidence = ("成人下载目录里这份已经不在了，"
                                 "成人库里的整理份跟着删")
+                    scene = self.SCENE_ADULT_DOWNLOAD_DELETED
                 pend.append({"id": uuid.uuid4().hex, "kind": "adult", "key": key,
                              "twin": target, "lib": pair["lib"], "dl": pair["dl"],
-                             "detected": now, "due": due, "evidence": evidence})
+                             "detected": now, "due": due, "evidence": evidence,
+                             "reason": evidence, "scene": scene})
                 pend_keys.add(key)
                 changed = True
                 logger.info(f"浣熊 成人联动待删: {target}")

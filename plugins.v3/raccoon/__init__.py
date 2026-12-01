@@ -45,8 +45,11 @@ from .state_store import (STATE_KEY as STATE_KEY,
                           SHARD_KEYS as SHARD_KEYS,
                           StateStore,
                           _CommitRetry as _CommitRetry,
+                          _TrackedDict as _TrackedDict,
+                          _TrackedList as _TrackedList,
                           _digest_or_none as _digest_or_none,
-                          _shard_key as _shard_key)
+                          _shard_key as _shard_key,
+                          _track_value as _track_value)
 
 from .adult_cover_mixin import AdultCoverMixin
 from .adult_mixin import AdultMixin
@@ -65,7 +68,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊"
     plugin_desc = "删片删歌腾空间、清死种、成人刮削入库，一手包办。适配飞牛影视。"
     plugin_icon = "raccoon.png"
-    plugin_version = "0.9.100"
+    plugin_version = "0.9.120"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoon_"
@@ -118,6 +121,8 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     _music_base_map: Dict[str, Any] = {}
     _state_conflict = False
     _persisted_digest = None
+    _shard_cells: Dict[str, Any] = {}
+    _persisted_shard_versions: Dict[str, Any] = {}
     _generation = 0
     _stopping = False
 
@@ -291,11 +296,6 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 self._delete_delay_minutes = min(1440, max(1, int(config.get("delete_delay_minutes", 60))))
             except Exception:
                 self._delete_delay_minutes = 60
-            self._approve_once = bool(config.get("approve_deletes_once", False))
-            self._approve_confirmation = str(config.get("approve_confirmation") or "").strip()
-            self._reject_once = bool(config.get("reject_deletes_once", False))
-            self._reject_confirmation = str(config.get("reject_confirmation") or "").strip()
-
             # 视频/音乐目录来自 MP「设定 - 目录」：设置页「目录」组
             # 选了条目用选的，没选走自动匹配；MP 读不到时回退旧配置
             # 值。音乐基础库固定为音乐下载目录下的 MUSIC 子目录。
@@ -392,12 +392,15 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 ("sub_paused", []),
                 ("last_sweep", ""), ("hist_seen", []), ("pending_verify", {}),
                 ("verified_ok", {}), ("pending_verify_qb", {}), ("last_sweep_qb", ""),
-                ("pending_approval", []), ("legacy_pending_review", []),
+                ("pending_approval", []),
+                ("legacy_pending_review", []),
                 ("audit", []), ("last_approval_notify", 0), ("sweep_rejected", {}),
+                ("sweep_clean", {}),
                 ("music_pending", []), ("music_rejected", {}),
                 ("tail_cleanup_pending", {}), ("records_kept_audit_at", {}),
                 ("music_last_detect", 0), ("music_album_map", {}), ("music_base_map", {}),
                 ("music_tree_fingerprint", ""), ("music_last_full_rebuild", 0),
+                ("video_tree_fingerprint", ""), ("video_last_full_rebuild", 0),
                 ("adult_done", {}), ("adult_failed", {}), ("adult_links", {}), ("adult_pending", []),
                 ("adult_rejected", {}), ("adult_tail_cleanup_pending", {}),
                 ("adult_recent", []), ("adult_last_organize", 0),
@@ -417,6 +420,12 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                     self._state.setdefault("state_quarantine", {})[key] = copy.deepcopy(value)
                     self._state_conflict = True
                     self._state[key] = copy.deepcopy(default)
+            # 分片变更追踪（审计 发现7 第二步，v0.9.114）：加载、
+            # 迁移与默认值填充全部完成后，把三大分片整树包装成
+            # 可观察容器（state_store.track_shards）；此后各子系统
+            # 经别名对账本的任何就地改写都会递增分片版本号，保存
+            # 时未变分片靠版本号 O(1) 确证，不再每次全量算摘要。
+            self._track_state_shards()
             # Compare the persisted main row against the main-row
             # projection of the migrated in-memory state: equal
             # means nothing to write (steady sharded layout), any
@@ -447,10 +456,6 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         if self._enabled and not self._dry_run:
             self._start_background(self._process_tail_cleanup_pending)
         jobs_allowed = self._enabled and not self._dry_run and not self._state_conflict
-        if jobs_allowed and self._approve_once:
-            self._start_background(self._approval_job_entry, True, self._approve_confirmation)
-        if jobs_allowed and self._reject_once:
-            self._start_background(self._approval_job_entry, False, self._reject_confirmation)
         if jobs_allowed and self._music_enabled:
             self._start_background(self._music_bootstrap)
         if jobs_allowed and self._adult_enabled:
@@ -502,6 +507,11 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                     "transfer_blocked", "last_transfer_day",
                     "transfer_last_scan"):
             state.pop(key, None)
+        # 暂缓区下线（v0.9.107，feng 拍板：待删清单回退到整批
+        # 一键删除/取消，不再逐条确认）：approval_deferred 状态
+        # 键一次性丢弃——下线时生产暂缓区为 0 条，无条目可丢；
+        # 万一旧状态里有残留，也随本版直接清掉，不迁移。
+        state.pop("approval_deferred", None)
         inflight_pre = state.get("inflight_actions")
         if isinstance(inflight_pre, dict):
             for action_id in [k for k in inflight_pre
@@ -625,7 +635,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             {"path": "/relay_approve_deletes", "endpoint": self.api_approve_deletes, "methods": ["POST"],
              "summary": "批准执行待删清单"},
             {"path": "/relay_reject_deletes", "endpoint": self.api_reject_deletes, "methods": ["POST"],
-             "summary": "驳回待删清单（不删除）"},
+             "summary": "取消待删清单（整批不删除）"},
             {"path": "/relay_audit", "endpoint": self.api_audit, "methods": ["GET"],
              "summary": "审计流水（每个动作的依据与结果）"},
             {"path": "/relay_self_check", "endpoint": self.api_self_check, "methods": ["GET"],
@@ -725,6 +735,8 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             "dry_run": bool(getattr(self, "_dry_run", False)),
             "state_conflict": bool(getattr(self, "_state_conflict", False)),
             "state_version": state.get("state_version", 0),
+            "shard_commit_stats": state.get("shard_commit_stats", {}),
+            "shard_tracking": self._shard_tracking_report(),
             "music_ready": bool(getattr(self, "_music_ready", False)),
             "adult_ready": bool(getattr(self, "_adult_ready", False)),
             "scrape_configured": bool(self._adult_scrape_configured()),
@@ -780,6 +792,26 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     def _merge_state_shards(self, raw):
         return self._state_store().merge_shards(raw)
 
+    def _track_state_shards(self):
+        return self._state_store().track_shards()
+
+    def _shard_tracking_report(self):
+        """Per-shard mutation-tracking status for the self check
+        (finding 7, v0.9.114): a shard on the O(1) fast path has
+        tracked=True and version == persisted_version between
+        commits."""
+        cells = getattr(self, "_shard_cells", {}) or {}
+        versions = getattr(self, "_persisted_shard_versions", {}) or {}
+        report = {}
+        for name in SHARD_KEYS:
+            cell = cells.get(name)
+            report[name] = {
+                "tracked": cell is not None,
+                "version": cell.n if cell is not None else None,
+                "persisted_version": versions.get(name),
+            }
+        return report
+
     def _main_projection(self, shard_digests=None):
         return self._state_store().main_projection(
             shard_digests=shard_digests)
@@ -831,6 +863,10 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             if self._sync_delete_enabled:
                 self._detect_deletions()
                 self._execute_pending_deletes()
+            if self._auto_delete:
+                # 自动处理（v0.9.108）：待批准清单里积压的条
+                # 目由自动流程接管办掉，只在办完后发简洁汇总。
+                self._auto_execute_approvals()
             self._process_tail_cleanup_pending()
             if self._sweep_enabled:
                 self._check_pending_verify()

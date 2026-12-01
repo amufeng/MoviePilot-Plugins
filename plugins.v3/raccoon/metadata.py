@@ -62,7 +62,24 @@ def _open_image(data):
 
 
 class CoverFetchError(ValueError):
-    """A cover URL, DNS answer, or HTTP response was not safe to consume."""
+    """A cover URL, DNS answer, or HTTP response was not safe to consume.
+
+    ``status`` carries the HTTP status code when the failure *is*
+    an origin response (a non-200 status). Callers may treat a
+    404 as the origin's deterministic "does not exist" — measured
+    2026-12-01: the proxy route's 404s carry the origin's own
+    signature (DMM's openresty placeholder JPEG, AVE's IIS 404
+    page), so re-asking the same URL over the other route cannot
+    change the answer. Transport failures (reset/timeout/DNS) and
+    local validation failures leave ``status`` None: those say
+    nothing about the URL, and the other route may still reach
+    the origin (AVE's direct route fails at transport level where
+    the proxy route returns the definitive 404).
+    """
+
+    def __init__(self, message="", status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class MetadataError(RuntimeError):
@@ -299,7 +316,9 @@ def safe_fetch_cover(url, requester, proxies=None, resolver=socket.getaddrinfo,
     status_code, headers, iter_content(chunk_size=...), and close(). JPEG, PNG,
     GIF and WebP require matching MIME and magic (not a full image decode).
     All responses are closed; decoded streamed bytes are capped even without a
-    Content-Length. Failures raise CoverFetchError without including the URL.
+    Content-Length. Failures raise CoverFetchError without including the URL;
+    a failure that is an origin non-200 response carries its status code on
+    the error (see CoverFetchError), on both the requester and pinned paths.
     No I/O occurs until this function is called; tests can inject DNS and HTTP.
 
     ``transport="pinned"`` (direct path only, no proxies) connects to the
@@ -343,7 +362,8 @@ def safe_fetch_cover(url, requester, proxies=None, resolver=socket.getaddrinfo,
                 url = urljoin(url, location)
                 continue
             if status != 200:
-                raise CoverFetchError("Unexpected cover HTTP status")
+                raise CoverFetchError("Unexpected cover HTTP status",
+                                      status=status)
             media_type = (_header(response, "Content-Type") or "").split(";", 1)[0].strip().lower()
             host = urlsplit(url).hostname or ""
             app_cdn = host == "spfcas.com" or host.endswith(".spfcas.com")
