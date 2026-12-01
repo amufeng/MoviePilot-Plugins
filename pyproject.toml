@@ -1,0 +1,13 @@
+[tool.ruff]
+# 保守的 lint 基线（评审 P2-3）：只查语法错误与 pyflakes
+# （未定义名、未用导入、重复定义等真实问题），不开行长与
+# 风格类规则——代码早于 lint 引入，不为 lint 重排无关代码。
+target-version = "py311"
+# tests 只留本地、不随插件发布，不纳入 lint 范围。
+extend-exclude = ["tests"]
+
+[tool.ruff.lint]
+select = ["E9", "F"]
+# F841（未用局部变量）有 4 处既有存量（linkage/transfer/ui 各
+# 方法内的死赋值），不在本轮清理范围，基线先豁免、后续再议。
+ignore = ["F841"]

@@ -12,10 +12,9 @@ import os
 import stat
 import time
 import uuid
-from .adult import (adult_code_of, atomic_write_bytes, fallback_meta_from_name,
-                    serialize_nfo)
-from .common import (FALLBACK_RETRY_SECONDS, PLOT_RETRY_DELAYS, _PREFETCH_UNSET,
-                     _pass_serialized, _serialized_state, _state_guard, logger)
+from .adult import adult_code_of
+from .common import (_pass_serialized, _serialized_state, _state_guard,
+                     logger)
 from .javdb import JavDBRateLimitError
 from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
                      safe_remove_file, validate_path, verify_written_file)

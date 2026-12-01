@@ -23,14 +23,9 @@ is ever opened for in-place rewriting. Pre-journal crashes can leave harmless,
 unreferenced staging files; these are not guessed at or automatically removed.
 """
 
-import functools
 import ipaddress
-import json
-import os
 import re
 import socket
-import stat
-import uuid
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 
@@ -262,10 +257,6 @@ def _xor_bytes(data, key):
 def _fully_decodable(content):
     """True when PIL can decode the whole image, not just its header."""
     try:
-        import io
-
-        from PIL import Image
-
         with _open_image(content) as image:
             image.load()
         return True
@@ -666,10 +657,6 @@ def parse_ave_detail(html_text):
 
 def _decode_size(data):
     try:
-        import io
-
-        from PIL import Image
-
         with _open_image(data) as image:
             image.load()
             return image.size
@@ -940,8 +927,6 @@ def build_poster(data, code=None, faces=None):
     """
     try:
         import io
-
-        from PIL import Image
 
         with _open_image(data) as image:
             image.load()

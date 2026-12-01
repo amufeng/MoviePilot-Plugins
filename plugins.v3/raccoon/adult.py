@@ -8,10 +8,22 @@ import tempfile
 from xml.sax.saxutils import escape
 
 
-ADULT_VIDEO_EXTS = frozenset({
-    ".avi", ".flv", ".iso", ".m2ts", ".mkv", ".mov", ".mp4", ".mpeg",
-    ".mpg", ".rmvb", ".ts", ".webm", ".wmv",
-})
+try:
+    from .common import MEDIA_EXTS
+except ImportError:
+    # Standalone import: the isolated unit tests load this module
+    # top-level, where the package's common module (it needs the
+    # host's app.sdk.logging) cannot be imported. This literal
+    # mirrors common.MEDIA_EXTS; the derivation below is the
+    # production path, and a guard test pins the two together.
+    MEDIA_EXTS = frozenset({
+        ".avi", ".flv", ".iso", ".m2ts", ".mkv", ".mov", ".mp4",
+        ".rmvb", ".ts", ".webm", ".wmv",
+    })
+
+# 成人侧视频口径 = 通用媒体口径 + .mpeg/.mpg（评审 P2-3：单一
+# 来源派生，不再两处各写一份全集；视频侧口径逐字不变）。
+ADULT_VIDEO_EXTS = frozenset(MEDIA_EXTS | {".mpeg", ".mpg"})
 
 # 只有字幕附属文件跟随视频改名（整理时改成与视频同 stem，播放器才
 # 能自动加载）；图片、NFO 等其他附属文件一律保持原名——它们改成

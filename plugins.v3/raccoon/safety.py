@@ -215,7 +215,8 @@ def safe_remove_file(path, expected_key, allowed_roots, source_path=None, protec
         return size
     except Exception as exc:
         if not _restore_quarantine(quarantine, target):
-            raise SafetyError("安全核验失败，文件保留在隔离路径，需人工恢复") from exc
+            raise SafetyError(
+                f"安全核验失败，文件保留在隔离路径 {quarantine}，需人工恢复") from exc
         if isinstance(exc, SafetyError):
             raise
         raise SafetyError("安全核验失败，已恢复目标文件") from exc

@@ -12,21 +12,16 @@ import json
 import os
 import time
 from pathlib import Path
-from .adult import (adult_code_of, atomic_write_bytes, fallback_meta_from_name,
+from .adult import (atomic_write_bytes, fallback_meta_from_name,
                     serialize_nfo)
 from .common import (FALLBACK_RETRY_SECONDS, PLOT_RETRY_DELAYS, _PREFETCH_UNSET,
-                     _pass_serialized,
-                     _serialized_state, _state_guard, logger)
-from .javdb import (JavDBClient, JavDBError, JavDBNetworkError, JavDBOutcomeKind,
+                     _pass_serialized, _state_guard, logger)
+from .javdb import (JavDBClient, JavDBError, JavDBOutcomeKind,
                     JavDBProtocolError, JavDBRateLimitError,
                     pick_actor_avatar, pick_actor_id)
 from .javtxt import javtxt_lookup
-from .metadata import (CoverFetchError, MetadataError, ave_bigcover_urls,
-                       build_poster, dmm_cid_candidates, dmm_image_url,
-                       jacket_acceptable, parse_ave_detail, portrait_acceptable,
-                       safe_fetch_cover)
-from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
-                     safe_remove_file, validate_path, verify_written_file)
+from .metadata import MetadataError, parse_ave_detail
+from .safety import SafetyError, validate_path, verify_written_file
 
 
 class AdultScrapeMixin:
@@ -892,13 +887,10 @@ class AdultScrapeMixin:
             for name, is_plot_retry in jobs[:max(1, min(int(limit), 20))]:
                 if not self._task_current():
                     break
-                user = self._adult_peek_user()
-                if user is None:
-                    # Every account is cooling down: stop quietly;
-                    # the cooldown stamps say when to resume.
-                    break
-                self._adult_wait_title_slot(user)
                 if is_plot_retry:
+                    # 简介重试只查 javtxt（自有节流），不碰 JavDB：
+                    # 不取账号、不等标题槽、不改写标题时间戳
+                    # （评审 P2-4），账号全冷却时也照常进行。
                     try:
                         self._adult_retry_plot(name)
                     except Exception as exc:
@@ -910,6 +902,12 @@ class AdultScrapeMixin:
                     processed += 1
                     self._save_state()
                     continue
+                user = self._adult_peek_user()
+                if user is None:
+                    # Every account is cooling down: stop quietly;
+                    # the cooldown stamps say when to resume.
+                    break
+                self._adult_wait_title_slot(user)
                 served_by = user
                 # Commit the peeked account as this title's
                 # account, so the scrape sticks to it and the

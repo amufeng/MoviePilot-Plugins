@@ -16,61 +16,37 @@
 - 全部破坏性动作与下载器写操作受 dry_run 总闸控制：dry_run=True 时只做只读检查与报告，不改文件、不改订阅、不写下载器。
 """
 import copy
-import hashlib
-import json
 import os
-import re
-import stat
 import threading
 import time
 import uuid
-from functools import wraps
-from pathlib import Path
-from urllib.parse import urlparse
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from apscheduler.triggers.cron import CronTrigger
 
-from app.db.oper.transferhistory import TransferHistoryOper
 from app.schemas.types import MessageType, SystemConfigKey
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
-from app.sdk.services import DownloaderHelper
 
-from .adult import ADULT_SUBTITLE_EXTS, ADULT_VIDEO_EXTS, adult_code_of, atomic_write_bytes, atomic_write_text, fallback_meta_from_name, serialize_nfo
-from .javdb import (JavDBAuthError, JavDBClient, JavDBError, JavDBNetworkError,
-                   JavDBOutcomeKind, JavDBProtocolError, JavDBRateLimitError,
-                   pick_actor_avatar)
-from .facedetect import detect_faces
-from .metadata import (CoverFetchError, MetadataError, ave_bigcover_urls,
-                      build_poster, dmm_cid_candidates, dmm_image_url,
-                      jacket_acceptable, parse_ave_detail, portrait_acceptable,
-                      poster_anchor, safe_fetch_cover)
-from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
-                    safe_remove_file, validate_directory_pair, validate_path,
-                    verify_written_file)
+from .adult import ADULT_SUBTITLE_EXTS, ADULT_VIDEO_EXTS
+# JavDBError / JavDBNetworkError / JavDBOutcomeKind /
+# JavDBRateLimitError 是包的对外面（测试与外部经包命名空间取用），
+# 即使本文件内不直接引用也以冗余别名形式显式再导出
+# （评审 P2-2 清理时的例外）。
+from .javdb import (JavDBError as JavDBError,
+                    JavDBNetworkError as JavDBNetworkError,
+                    JavDBOutcomeKind as JavDBOutcomeKind,
+                    JavDBRateLimitError as JavDBRateLimitError)
+from .safety import SafetyError, is_within, parse_identity_key
 
-STATE_KEY = "raccoon_state_v2"
-
-
-class _CommitRetry(Exception):
-    """A state snapshot raced a concurrent mutation; retry the
-    commit instead of freezing into conflict mode (review 重-1)."""
-
-# 状态分片（优化2，2026-11-30）：三个大账本单独存 plugindata 行，
-# 主状态只留小状态 + 分片清单（_shards: 名称→内容摘要）。生产实测
-# 整体状态约 30MB，其中 music_base_map 独占约 25MB——不分片时
-# 每次保存都要整包深拷贝并重写 30MB。分片后：保存只写真正变了的
-# 分片，没变的大账本零成本；主状态回到 1MB 以内。
-SHARD_KEYS = ("music_base_map", "music_album_map", "links")
-
-
-def _shard_key(name):
-    return f"{STATE_KEY}_shard_{name}"
-
-
-def _digest_or_none(value):
-    return _state_digest(value) if isinstance(value, dict) else None
+# 状态常量与提交协议已收口到 state_store.StateStore（评审
+# P2-1）；此处再导出，保持包级名称不变（测试经包命名空间取用）。
+from .state_store import (STATE_KEY as STATE_KEY,
+                          SHARD_KEYS as SHARD_KEYS,
+                          StateStore,
+                          _CommitRetry as _CommitRetry,
+                          _digest_or_none as _digest_or_none,
+                          _shard_key as _shard_key)
 
 from .adult_cover_mixin import AdultCoverMixin
 from .adult_mixin import AdultMixin
@@ -79,8 +55,8 @@ from .linkage_mixin import LinkageMixin
 from .music_mixin import MusicMixin
 from .transfer_mixin import TransferMixin
 from .ui_mixin import UIMixin
-from .common import (FALLBACK_RETRY_SECONDS, MEDIA_EXTS, PLOT_RETRY_DELAYS,
-                     _PREFETCH_UNSET, _is_media, _serialized_state,
+from .common import (MEDIA_EXTS as MEDIA_EXTS,
+                     PLOT_RETRY_DELAYS as PLOT_RETRY_DELAYS,
                      _state_digest, _state_value_type_ok)
 
 
@@ -89,7 +65,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊"
     plugin_desc = "qBit 转移TR 做种、删片删歌腾空间、清死种、成人刮削入库，一手包办。适配飞牛影视。"
     plugin_icon = "raccoon.png"
-    plugin_version = "0.9.96"
+    plugin_version = "0.9.97"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoon_"
@@ -825,153 +801,29 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     # ============================================================
     # 工具
     # ============================================================
-    def _merge_state_shards(self, raw):
-        """Load helper for the sharded layout: fold the ledger rows
-        back into the in-memory state and record each shard row's
-        persisted digest in self._persisted_shard_digests.
+    # 状态存取已收口到 StateStore（评审 P2-1）：本类只留同名
+    # 转发，状态格式、提交协议与调用点全部不变。
+    def _state_store(self):
+        store = getattr(self, "_state_store_obj", None)
+        if store is None:
+            store = self._state_store_obj = StateStore(self)
+        return store
 
-        Legacy blobs (no _shards manifest) carry the ledgers inline;
-        they are returned as-is and the first commit migrates them.
-        A shard whose digest differs from the manifest means the
-        previous commit was torn (shards written, main not): the
-        shard row is a complete self-consistent value and the disk
-        checks arbitrate the ledgers anyway, so it wins and we log
-        it instead of freezing into conflict mode.
-        """
-        self._persisted_shard_digests = {}
-        if not isinstance(raw, dict):
-            return raw
-        manifest = raw.get("_shards")
-        if not isinstance(manifest, dict):
-            return raw
-        merged = dict(raw)
-        for name in SHARD_KEYS:
-            stored = None
-            try:
-                stored = self.get_data(_shard_key(name))
-            except Exception:
-                stored = None
-            if isinstance(stored, dict):
-                actual = _state_digest(stored)
-                if actual != manifest.get(name):
-                    logger.warning(
-                        f"浣熊 状态分片 {name} 与主状态清单不一致"
-                        "（上次保存未完整落盘），以分片内容为准继续")
-                merged[name] = stored
-                self._persisted_shard_digests[name] = actual
-            else:
-                self._persisted_shard_digests[name] = None
-        return merged
+    def _merge_state_shards(self, raw):
+        return self._state_store().merge_shards(raw)
 
     def _main_projection(self, shard_digests=None):
-        """The main-row snapshot for the current in-memory state:
-        everything except the sharded ledgers, plus the manifest.
-        During a commit the manifest digests come from the caller
-        (computed from the shard snapshots themselves, review
-        P0-1); standalone callers get live-state digests."""
-        projection = {key: copy.deepcopy(value)
-                      for key, value in self._state.items()
-                      if key not in SHARD_KEYS}
-        if shard_digests is None:
-            shard_digests = {
-                name: _digest_or_none(self._state.get(name))
-                for name in SHARD_KEYS}
-        projection["_shards"] = dict(shard_digests)
-        return projection
+        return self._state_store().main_projection(
+            shard_digests=shard_digests)
 
     def _save_state(self):
-        return self._commit_state_snapshot(allow_migration=False)
+        return self._state_store().save()
 
     def _commit_state_snapshot(self, allow_migration=False):
-        # 长 pass 移出状态锁后（重-1），提交偶尔会撞上某个字典
-        # 正在被改的瞬间——那是短暂竞态，重试几次即可，不该
-        # 直接冻进冲突模式。
-        for _attempt in range(3):
-            try:
-                return self._commit_state_once(allow_migration)
-            except _CommitRetry:
-                time.sleep(0.05)
-        self._state_conflict = True
-        logger.error("浣熊 保存状态连续遇到并发修改，暂停破坏性操作")
-        return False
+        return self._state_store().commit_snapshot(allow_migration)
 
     def _commit_state_once(self, allow_migration=False):
-        lock = getattr(self, "_state_lock", None)
-        if lock is None or self._state_conflict:
-            return False
-        if not allow_migration and (not self._task_current() or not self._enabled):
-            return False
-        if self._dry_run and not allow_migration:
-            return True
-        with lock:
-            old_version = int(self._state.get("state_version", 0))
-            old_persisted_digest = self._persisted_digest
-            old_shard_digests = dict(
-                getattr(self, "_persisted_shard_digests", {}) or {})
-            try:
-                persisted = self.get_data(STATE_KEY)
-                if _state_digest(persisted) != old_persisted_digest:
-                    self._state_conflict = True
-                    logger.error("浣熊 检测到状态被外部修改，拒绝覆盖并暂停破坏性操作")
-                    return False
-                # Shards first, main last: a crash between them is
-                # the torn-commit case the loader accepts. A shard
-                # is only rewritten when its content changed; before
-                # overwriting one, verify the row still holds what
-                # we last persisted (external-modification guard).
-                # Snapshot BEFORE digest (review P0-1): each shard
-                # is deep-copied first and the digest is taken from
-                # the copy itself, never from the live dict. The old
-                # order (digest the live dict, then deepcopy) let a
-                # lock-free pass mutate a shard between the two
-                # steps, pairing a digest with different content —
-                # the next commit then mistook its own write for an
-                # external modification and froze into conflict
-                # mode. Deepcopy, digest and writes all happen
-                # under the state lock here, so a recorded digest
-                # always describes the exact value persisted; a
-                # mutation racing the deepcopy either lands inside
-                # the snapshot or stays in memory for the next
-                # commit — never in between.
-                shard_snaps = {}
-                shard_writes = {}
-                for name in SHARD_KEYS:
-                    snap = copy.deepcopy(self._state.get(name))
-                    snap_digest = _digest_or_none(snap)
-                    shard_snaps[name] = snap_digest
-                    if snap_digest == old_shard_digests.get(name):
-                        continue
-                    stored_digest = _digest_or_none(
-                        self.get_data(_shard_key(name)))
-                    if stored_digest != old_shard_digests.get(name):
-                        self._state_conflict = True
-                        logger.error(
-                            f"浣熊 检测到状态分片 {name} 被外部修改，"
-                            "拒绝覆盖并暂停破坏性操作")
-                        return False
-                    shard_writes[name] = (snap, snap_digest)
-                for name, (snap, _digest) in shard_writes.items():
-                    self.save_data(_shard_key(name), snap)
-                self._state["state_version"] = old_version + 1
-                snapshot = self._main_projection(shard_digests=shard_snaps)
-                self.save_data(STATE_KEY, snapshot)
-                self._persisted_digest = _state_digest(snapshot)
-                self._persisted_shard_digests = dict(shard_snaps)
-                return True
-            except RuntimeError:
-                # 快照/摘要进行中字典被并发改动（重-1 的配套）：
-                # 还原版本与摘要后交给外层重试，不算冲突。
-                self._state["state_version"] = old_version
-                self._persisted_digest = old_persisted_digest
-                self._persisted_shard_digests = old_shard_digests
-                raise _CommitRetry()
-            except Exception as e:
-                self._state["state_version"] = old_version
-                self._persisted_digest = old_persisted_digest
-                self._persisted_shard_digests = old_shard_digests
-                self._state_conflict = True
-                logger.error(f"浣熊 保存状态失败，暂停破坏性操作: {e}")
-                return False
+        return self._state_store().commit_once(allow_migration)
 
     def _notify(self, title: str, text: str):
         logger.info(f"浣熊通知 [{title}] {text}")
@@ -995,23 +847,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
 
     def _downloaders(self):
         """Return services without mutating shared downloader instances."""
-        from app.sdk.services import DownloaderHelper
-        qb_name = tr_name = None
-        qb_inst = tr_inst = None
-        try:
-            helper = DownloaderHelper()
-            for name, cfg in (helper.get_configs() or {}).items():
-                ctype = str(self._tget(cfg, "type", default="") or "").lower()
-                svc = helper.get_service(name=name)
-                if not svc:
-                    continue
-                if "transmission" in ctype and tr_inst is None:
-                    tr_name, tr_inst = name, svc.instance
-                elif "qbittorrent" in ctype and qb_inst is None:
-                    qb_name, qb_inst = name, svc.instance
-        except Exception as e:
-            logger.error(f"浣熊 获取下载器失败: {e}")
-        return qb_name, qb_inst, tr_name, tr_inst
+        return self._gateway().downloaders()
 
 
     # ============================================================
@@ -1032,9 +868,11 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 self._execute_pending_deletes()
             if self._transfer_enabled:
                 if self._transfer_due():
+                    # 日标记在扫描执行完之后才写（评审 P2-4）：扫描
+                    # 抛错或空转时不落戳，下一个 tick 仍会重试。
+                    self._scan_transfers()
                     self._state["last_transfer_day"] = time.strftime("%Y-%m-%d")
                     self._save_state()
-                    self._scan_transfers()
                 self._check_pending_transfers()
                 self._recheck_blocked_transfers()
             self._process_tail_cleanup_pending()

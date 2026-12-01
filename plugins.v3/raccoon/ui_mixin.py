@@ -9,9 +9,7 @@ mutation lives here beyond reading it.
 """
 import os
 import time
-from typing import Any, Dict, List, Optional
-
-from .common import logger
+from typing import List, Optional
 
 
 class UIMixin:
@@ -328,135 +326,6 @@ class UIMixin:
                     margin-top: 1px;
                 }
                 """
-
-    # 审计动作 → （页面用语， 等级， 图标）；等级决定胶囊颜色：
-    # success 绿 / warning 黄 / error 红 / info 蓝 / secondary 灰。
-    _AUDIT_META = {
-        "transfer_done": ("转种完成", "success", "mdi-check"),
-        "transfer_started": ("开始转种", "info", "mdi-play"),
-        "transfer_blocked": ("转种没成", "error", "mdi-alert-octagon-outline"),
-        "delete_queued": ("等联动删除", "warning", "mdi-clock-outline"),
-        "sync_delete_cancelled": ("联动已撤销", "info", "mdi-undo-variant"),
-        "sync_delete_obsolete": ("待删项已关闭", "secondary", "mdi-close-circle-outline"),
-        "subscription_paused": ("已停订阅", "warning", "mdi-pause-circle-outline"),
-        "approval_executed": ("待删已执行", "success", "mdi-check"),
-        "approval_rejected": ("待删已放弃", "secondary", "mdi-close"),
-        "approval_invalidated": ("批准已失效", "warning", "mdi-alert-outline"),
-        "approved_delete_error": ("删除出错", "error", "mdi-alert-octagon-outline"),
-        "approved_delete_skipped": ("删除已跳过", "secondary", "mdi-skip-next-outline"),
-        "record_removed": ("记录已清", "success", "mdi-check"),
-        "records_removed": ("记录已清", "success", "mdi-check"),
-        "records_kept": ("记录保留", "info", "mdi-shield-check-outline"),
-        "record_remove_unverified": ("未核实保留", "warning", "mdi-alert-outline"),
-        "sweep_verified_ok": ("校验完好", "success", "mdi-check"),
-        "music_delete": ("删歌已联动", "success", "mdi-check"),
-        "music_delete_cancelled": ("联动已撤销", "info", "mdi-undo-variant"),
-        "music_delete_obsolete": ("待删项已关闭", "secondary", "mdi-close-circle-outline"),
-        "adult_organized": ("已整理", "success", "mdi-check"),
-        "adult_scraped": ("已刮削", "info", "mdi-information-outline"),
-        "adult_delete": ("删片已联动", "success", "mdi-check"),
-        "adult_delete_cancelled": ("联动已撤销", "info", "mdi-undo-variant"),
-        "adult_delete_obsolete": ("待删项已关闭", "secondary", "mdi-close-circle-outline"),
-    }
-    _LEVEL_COLOR = {"success": "success", "warning": "warning", "error": "error",
-                    "info": "info", "secondary": "secondary"}
-
-    def _ui_pill(self, level, text, icon=None):
-        props = {"size": "x-small", "variant": "tonal",
-                 "color": self._LEVEL_COLOR.get(level, "info")}
-        if icon:
-            props["prepend-icon"] = icon
-        return {"component": "VChip", "props": props, "text": text}
-
-    def _ui_stat(self, label, value, meta, color, icon):
-        """统计块：小标题（图标+名称）/ 大数字（主题色）/ 一行细分。"""
-        return {"component": "div",
-                "props": {"class": "raccoon-stat app-card-shell app-card-colorful",
-                          "style": f"--app-card-accent-rgb: var(--v-theme-{color});"},
-                "content": [
-                    {"component": "div", "props": {"class": "raccoon-stat__head"},
-                     "content": [
-                         {"component": "VIcon",
-                          "props": {"size": "x-small", "color": color},
-                          "text": icon},
-                         {"component": "span", "text": label}]},
-                    {"component": "div",
-                     "props": {"class": f"raccoon-stat__value text-{color}"},
-                     "text": value},
-                    {"component": "div", "props": {"class": "raccoon-stat__meta"},
-                     "text": meta},
-                ]}
-
-    def _ui_section(self, title, icon, chip_text, body):
-        head = [
-            {"component": "VIcon",
-             "props": {"size": "small", "color": "primary"}, "text": icon},
-            {"component": "span", "props": {"class": "raccoon-section-title"},
-             "text": title},
-            {"component": "VSpacer"},
-        ]
-        if chip_text:
-            head.append({"component": "VChip",
-                         "props": {"size": "x-small", "variant": "tonal",
-                                   "color": "primary"},
-                         "text": chip_text})
-        return {"component": "div", "props": {"class": "raccoon-section"},
-                "content": [
-                    {"component": "div",
-                     "props": {"class": "raccoon-section-head"}, "content": head},
-                    body,
-                ]}
-
-    def _ui_table(self, headers, rows):
-        """紧凑表格：外层描边圆角框 + VTable(compact)，原生 thead/tbody。"""
-        ths = [{"component": "th", "props": {"class": cls}, "text": text}
-               for text, cls in headers]
-        return {"component": "div", "props": {"class": "raccoon-table-wrap"},
-                "content": [
-                    {"component": "VTable",
-                     "props": {"hover": True, "density": "compact",
-                               "class": "raccoon-table"},
-                     "content": [
-                         {"component": "thead", "content": [
-                             {"component": "tr", "content": ths}]},
-                         {"component": "tbody", "content": rows},
-                     ]}]}
-
-    def _ui_row(self, when, pill, main, meta=None):
-        cells = [
-            {"component": "td", "props": {"class": "raccoon-time"}, "text": when},
-            {"component": "td", "props": {"class": "raccoon-status-cell"},
-             "content": [pill]},
-            {"component": "td", "content": [
-                {"component": "div", "props": {"class": "raccoon-cell-main"},
-                 "text": main},
-            ] + ([{"component": "div", "props": {"class": "raccoon-cell-meta"},
-                   "text": meta}] if meta else [])},
-        ]
-        return {"component": "tr", "content": cells}
-
-    def _ui_empty_row(self, text):
-        return {"component": "tr", "content": [
-            {"component": "td", "props": {"class": "raccoon-time"}, "text": ""},
-            {"component": "td", "props": {"class": "raccoon-status-cell"},
-             "content": [self._ui_pill("secondary", "暂无", "mdi-minus")]},
-            {"component": "td", "content": [
-                {"component": "div", "props": {"class": "raccoon-cell-meta"},
-                 "text": text}]},
-        ]}
-
-    def _audit_rows(self, st, actions, limit=5):
-        """某组任务最近的审计流水 → 表格行（新在前）。"""
-        picked = [e for e in reversed(st.get("audit", []) or [])
-                  if e.get("action") in actions][:limit]
-        rows = []
-        for e in picked:
-            label, level, icon = self._AUDIT_META.get(
-                e.get("action"), (e.get("action", ""), "info", "mdi-information-outline"))
-            when = time.strftime("%m-%d %H:%M", time.localtime(e.get("ts", 0)))
-            rows.append(self._ui_row(when, self._ui_pill(level, label, icon),
-                                     e.get("target", ""), e.get("evidence", "")))
-        return rows
 
     def _directory_options(self):
         """Options for the directory selects: the automatic

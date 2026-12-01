@@ -95,33 +95,6 @@ def _checked_json(response: Any) -> Any:
     return response.json()
 
 
-def _retry_after_from_headers(headers: Any, clock: Callable[[], float]) -> Optional[float]:
-    """Parse a Retry-After header value (seconds or HTTP-date).
-
-    Shared by both clients (review J-6): tolerates a missing or
-    non-Mapping headers object and never returns a negative wait.
-    """
-    raw = None
-    if isinstance(headers, Mapping):
-        for key, value in headers.items():
-            if str(key).lower() == "retry-after":
-                raw = value
-                break
-    if raw is None:
-        return None
-    try:
-        return max(float(str(raw).strip()), 0.0)
-    except (TypeError, ValueError):
-        pass
-    try:
-        retry_at = parsedate_to_datetime(str(raw))
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=datetime.timezone.utc)
-        return max(retry_at.timestamp() - float(clock()), 0.0)
-    except Exception:
-        return None
-
-
 class JavDBClient:
     """JavDB client with injected I/O, time, and sleep functions.
 

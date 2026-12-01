@@ -10,17 +10,17 @@ before clearing any suspected dead record.
 """
 import os
 import re
-import stat
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Optional
 
 from app.db.oper.transferhistory import TransferHistoryOper
 
-from .common import _is_media, _serialized_state, logger
-from .safety import (SafetyError, cleanup_empty_dirs, is_within,
-                     parse_identity_key, safe_remove_file, validate_path)
+from .common import _serialized_state, logger
+from .downloaders import (DownloaderGateway, query_torrents as _dl_query_torrents,
+                          tget as _dl_tget, thash as _dl_thash)
+from .safety import SafetyError
 
 
 class TransferMixin:
@@ -246,14 +246,6 @@ class TransferMixin:
             return self._check_file_map(root, files, strict_size=strict_size)
         except Exception:
             return "unknown", 0, 0, []
-
-    def _verify_content(self, save_path, content, org_src=None, strict_size=True, media_only=False):
-        files = self._torrent_files(content)
-        if files is None:
-            return "unknown", 0, 0, []
-        if media_only:
-            files = [item for item in files if _is_media(item[0])]
-        return self._check_file_map(save_path, files, strict_size=strict_size)
 
     def _transfer_precheck(self, inst, torrent, content):
         """TR adds original names, so a renamed/flattened qB layout cannot be handed off."""
@@ -640,111 +632,35 @@ class TransferMixin:
     # ============================================================
     # 死种清道夫
     # ============================================================
-    def _bind_downloader_owner(self, instance):
-        """Compatibility shim; shared downloader instances no longer carry plugin state."""
-        return instance
-
-    # ---- 下载器适配层（主-13：按类型显式分发，不再多签名轮试） ----
-    # MP 3.2.9 实测：_downloaders() 给的是原始 server 对象
-    # （qbittorrent.py / transmission.py 的客户端类），两者的
-    # delete_torrents(delete_file, ids) 与 start_torrents(ids)
-    # 签名一致。某个类型日后改签名时只动它自己的适配函数；
-    # 接口缺失或报错都点名类型进日志，不吞错换签名。
-    @staticmethod
-    def _remove_qb_record(inst, thash):
-        return inst.delete_torrents(delete_file=False, ids=[thash])
-
-    @staticmethod
-    def _remove_tr_record(inst, thash):
-        return inst.delete_torrents(delete_file=False, ids=[thash])
-
-    @staticmethod
-    def _start_qb_record(inst, thash):
-        return inst.start_torrents(ids=[thash])
-
-    @staticmethod
-    def _start_tr_record(inst, thash):
-        return inst.start_torrents(ids=[thash])
-
-    @staticmethod
-    def _adapter_result_ok(result) -> bool:
-        return not (result is False or
-                    (isinstance(result, dict) and result.get("success") is False))
+    # ---- 下载器适配层已收口到 DownloaderGateway（评审 P2-1） ----
+    # 本类只留同名转发：调用点与测试面不变，客户端对象的获取与
+    # 调用分发只存在于 downloaders.py 一处。
+    def _gateway(self):
+        gateway = getattr(self, "_dl_gateway", None)
+        if gateway is None:
+            gateway = self._dl_gateway = DownloaderGateway(self)
+        return gateway
 
     def _call_remove(self, inst, thash, kind=None) -> bool:
         """删一条种子记录（不删文件），按 kind（"qB"/"TR"）显式分发。"""
-        if not self._side_effects_allowed():
-            return False
-        adapter = (self._remove_tr_record if kind == "TR"
-                   else self._remove_qb_record)
-        try:
-            result = adapter(inst, thash)
-        except Exception as e:
-            logger.error(
-                f"浣熊 删除 {kind or 'qB'} 种子记录失败 {thash}: {e!r}")
-            return False
-        return self._adapter_result_ok(result)
+        return self._gateway().call_remove(inst, thash, kind=kind)
 
     def _call_start(self, inst, thash, kind=None) -> bool:
         """启动一条种子记录，按 kind（"qB"/"TR"）显式分发。"""
-        if not self._side_effects_allowed():
-            return False
-        adapter = (self._start_tr_record if kind == "TR"
-                   else self._start_qb_record)
-        try:
-            result = adapter(inst, thash)
-        except Exception as e:
-            logger.error(
-                f"浣熊 启动 {kind or 'qB'} 种子记录失败 {thash}: {e!r}")
-            return False
-        return self._adapter_result_ok(result)
+        return self._gateway().call_start(inst, thash, kind=kind)
 
     def _tr_add(self, inst, content: bytes, save_path: str):
         return self._add_torrent_checked(inst, content, save_path)
 
     def _add_torrent_checked(self, inst, content: bytes, save_path: str):
-        if not self._side_effects_allowed():
-            raise RuntimeError("下载器写操作已暂停")
-        if callable(getattr(inst, "download", None)):
-            result = inst.download(content=content, download_dir=Path(save_path), cookie="")
-        elif callable(getattr(inst, "add_torrent", None)):
-            result = inst.add_torrent(content=content, download_dir=save_path)
-        else:
-            raise RuntimeError("Transmission 添加接口不可用")
-        if result is False or (isinstance(result, dict) and result.get("success") is False):
-            raise RuntimeError("Transmission 拒绝添加种子")
-        return result
+        return self._gateway().add_torrent_checked(inst, content, save_path)
 
     def _downloader_server(self, name, inst):
-        """拿到带 recheck_torrents 的 server 对象（qB/TR 通用），失败返回 None。
-        实测 DownloaderHelper 给的 instance 本身就是 server 对象；
-        拿到的是模块对象时经 get_instance(name) 取 server。"""
-        if inst is None:
-            return None
-        if hasattr(inst, "recheck_torrents"):
-            return inst
-        try:
-            srv = inst.get_instance(name)
-            return srv if srv is not None and hasattr(srv, "recheck_torrents") else None
-        except Exception as e:
-            logger.error(f"浣熊 获取下载器 server 失败: {e}")
-            return None
+        return self._gateway().downloader_server(name, inst)
 
     def _recheck(self, name, inst, hashes):
         """True=accepted, False=rejected/unavailable, None=unknown remote outcome."""
-        if not hashes or not self._side_effects_allowed():
-            return False
-        server = self._downloader_server(name, inst)
-        if server is None or not self._side_effects_allowed():
-            return False
-        try:
-            result = server.recheck_torrents(ids=list(hashes))
-            if result is None:
-                return None
-            return not (result is False or isinstance(result, dict) and result.get("success") is False)
-        except Exception as e:
-            logger.error(f"浣熊 触发校验结果未知: {type(e).__name__}")
-            return None
+        return self._gateway().recheck(name, inst, hashes)
 
     @staticmethod
     def _is_checking(t) -> bool:
@@ -969,37 +885,12 @@ class TransferMixin:
 
     @staticmethod
     def _query_torrents(instance):
-        if instance is None:
-            return False, []
-        try:
-            result = instance.get_torrents()
-            if isinstance(result, tuple):
-                # MP 下载器约定：get_torrents 返回 (列表, 错误标志)，
-                # False/None/"" 表示成功，True 或非空错误文本表示失败
-                if not result or (len(result) > 1 and result[1]):
-                    logger.error("浣熊 下载器返回错误标志，种子列表不可用")
-                    return False, []
-                result = result[0]
-            if result is None or isinstance(result, (str, bytes, dict, bool)):
-                return False, []
-            torrents = list(result)
-            if any(not isinstance(TransferMixin._thash(t), str) or not TransferMixin._thash(t) for t in torrents):
-                return False, []
-            return True, torrents
-        except Exception as e:
-            logger.error(f"浣熊 读取种子列表失败: {e}")
-            return False, []
-
-    @staticmethod
-    def _torrents(instance) -> List[Any]:
-        ok, torrents = TransferMixin._query_torrents(instance)
-        return torrents if ok else []
-
+        return _dl_query_torrents(instance)
 
     @staticmethod
     def _thash(t):
         """种子哈希：DownloaderTorrent 用 hash，TR 原生 Torrent 对象用 hashString"""
-        return TransferMixin._tget(t, "hash", "hashString", "hash_string", "info_hash")
+        return _dl_thash(t)
 
     @staticmethod
     def _progress100(t) -> float:
@@ -1013,15 +904,5 @@ class TransferMixin:
 
     @staticmethod
     def _tget(t, *names, default=None):
-        for n in names:
-            try:
-                v = t.get(n) if isinstance(t, dict) else getattr(t, n, None)
-            except Exception:
-                # transmission-rpc 的 Torrent.__getattr__ 对缺失字段抛
-                # KeyError 而非 AttributeError，getattr 的默认值兜不住，
-                # 必须把任意异常都按「字段不存在」处理
-                v = None
-            if v is not None:
-                return v
-        return default
+        return _dl_tget(t, *names, default=default)
 

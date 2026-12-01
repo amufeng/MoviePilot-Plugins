@@ -13,7 +13,6 @@ import os
 import stat
 import time
 import uuid
-from typing import Any, Dict, List, Optional
 
 from .common import _pass_serialized, _serialized_state, _state_guard, logger
 from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,

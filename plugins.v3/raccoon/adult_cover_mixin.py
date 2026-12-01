@@ -8,18 +8,14 @@ motion).
 """
 import os
 import re
-from .adult import (adult_code_of, atomic_write_bytes, fallback_meta_from_name,
-                    serialize_nfo)
+from .adult import atomic_write_bytes
 from .facedetect import detect_faces
-from .javdb import (JavDBClient, JavDBError, JavDBNetworkError, JavDBOutcomeKind,
-                    JavDBProtocolError, JavDBRateLimitError,
-                    pick_actor_avatar)
-from .metadata import (CoverFetchError, MetadataError, ave_bigcover_urls,
+from .javdb import JavDBProtocolError
+from .metadata import (CoverFetchError, ave_bigcover_urls,
                        build_poster, dmm_cid_candidates, dmm_image_url,
-                       jacket_acceptable, parse_ave_detail, portrait_acceptable,
+                       jacket_acceptable, portrait_acceptable,
                        safe_fetch_cover)
-from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
-                     safe_remove_file, validate_path, verify_written_file)
+from .safety import SafetyError, validate_path, verify_written_file
 
 
 class AdultCoverMixin:
