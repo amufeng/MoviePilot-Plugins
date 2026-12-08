@@ -1,0 +1,7 @@
+# Javrate (the domestic category's source) sits behind a
+# Cloudflare TLS-fingerprint check: only an impersonating
+# transport gets real pages from the NAS. curl_cffi is used
+# lazily by the Javrate route alone — when it is missing the
+# source degrades to disabled and every other line is
+# unaffected (see javrate.py).
+curl_cffi>=0.7

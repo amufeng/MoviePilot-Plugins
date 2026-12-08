@@ -1,0 +1,2022 @@
+# -*- coding: utf-8 -*-
+"""Adult library organizing: intake by code with the
+scrape-conclusion gate, hardlink placement (videos
+linked LAST, after NFO and covers are on disk) and
+delete linkage. Scraping lives in
+adult_scrape_mixin, the cover pipeline in
+adult_cover_mixin (split v0.9.75 — pure code motion).
+"""
+import hashlib
+import json
+import os
+import stat
+import time
+import uuid
+from .adult import (adult_code_conflict, adult_code_of, adult_folder_name,
+                    classify_part_name, episode_assignments,
+                    episode_stem_name, parse_cd_stem,
+                    parse_episode_stem, residue_search_token,
+                    western_fallback_meta,
+                    western_identity_name)
+from .common import (FALLBACK_RETRY_SECONDS, _pass_serialized,
+                     _serialized_state, _state_guard, logger)
+from .javdb import JavDBProtocolError, JavDBRateLimitError
+from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
+                     safe_remove_file, validate_path, verify_written_file)
+
+
+# --- Delivered-set reconciliation (RT39) -------------------
+# feng 2026-12-05: 「需要在流程上杜绝此类事情发生」——
+# RT36 conversion exposed the gap: the identity rename carried
+# EVERY stem-bound sidecar of the old delivery into the new
+# naming, and no step ever compared the folder against what
+# the new delivery actually ships, so the superseded per-part
+# posters of the movie-form era survived inside the TV-form
+# folder as duplicates. The reconcile below is part of the
+# landing sequence itself: every apply path ends with it, and
+# the organize pass re-verifies concluded works as a backstop,
+# so a folder's contents converge to the work's delivered set
+# by construction, not by cleanup rounds.
+
+_DELIVERED_SIDECAR_SUFFIXES = ("-poster.jpg", "-fanart.jpg",
+                               ".nfo", ".jpg")
+_DELIVERED_FOLDER_FILES = ("movie.nfo", "tvshow.nfo", "poster.jpg",
+                           "folder.jpg", "backdrop.jpg")
+
+
+class AdultMixin:
+    @staticmethod
+    def _adult_code_of(text):
+        return adult_code_of(text)
+
+    @_serialized_state
+    def _adult_bootstrap(self):
+        if not self._validated_pair("成人", self._adult_download_root, self._adult_library_root):
+            return
+        try:
+            lib_root = self._adult_library_root
+            dl_root = self._adult_download_root
+            lib_by_inode = {}
+            if lib_root and os.path.isdir(lib_root):
+                for dp, _dn, fn in os.walk(lib_root):
+                    for f in fn:
+                        p = os.path.join(dp, f)
+                        try:
+                            st = os.stat(p)
+                        except OSError:
+                            continue
+                        lib_by_inode[f"{st.st_dev}:{st.st_ino}"] = p
+            links = self._state.setdefault("adult_links", {})
+            changed = False
+            if dl_root and os.path.isdir(dl_root):
+                for dp, _dn, fn in os.walk(dl_root):
+                    for f in fn:
+                        p = os.path.join(dp, f)
+                        try:
+                            st = os.stat(p)
+                        except OSError:
+                            continue
+                        key = f"{st.st_dev}:{st.st_ino}"
+                        if key in lib_by_inode and key not in links:
+                            rel = os.path.relpath(p, dl_root)
+                            links[key] = {"lib": lib_by_inode[key], "dl": p,
+                                          "title": rel.split(os.sep)[0]}
+                            changed = True
+            for key in list(links.keys()):
+                lk = links[key]
+                if not os.path.exists(lk.get("lib", "")) and not os.path.exists(lk.get("dl", "")):
+                    links.pop(key, None)
+                    changed = True
+            if changed:
+                self._save_state()
+            self._adult_ready = True
+            logger.info(f"浣熊 成人模块就绪：配对 {len(links)} 份，"
+                        f"已整理 {len(self._state.get('adult_done', {}))} 部")
+        except Exception as e:
+            logger.error(f"浣熊 成人模块启动失败: {e}", exc_info=True)
+
+    def _adult_source_scan(self, name):
+        """一次遍历源条目，同时产出清单指纹与文件列表（发现 5）。
+
+        此前同一轮整理对同一源目录走三遍：扫描段算一遍指纹、
+        process 里再算一遍、紧接着为收集 files 再 walk 一遍；三遍
+        之间文件若变动，指纹与 files 还可能来自不同瞬间。现在一
+        遍遍历同时产出两者，扫描段的结果随参数传给 process 复用。
+        指纹的行内容、排序与 sha256 口径逐字不变；严格校验（非
+        普通文件/符号链接即抛）仍在这遍遍历里先行执行。返回
+        (manifest, files)：目录条目的 files 是 walk 顺序的路径
+        列表，单文件条目是 [entry]，空目录是 ("", [])。
+        """
+        root = os.path.abspath(os.path.expanduser(self._adult_download_root))
+        entry = os.path.join(root, name)
+        validate_path(entry, root, include_root=False)
+        st = os.lstat(entry)
+        if os.path.islink(entry):
+            raise SafetyError("成人下载条目不能是符号链接")
+        collected = []
+        if os.path.isdir(entry):
+            rows = []
+            for directory, dirs, filenames in os.walk(entry, followlinks=False):
+                validate_path(directory, root, include_root=False)
+                dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(directory, d))]
+                for filename in filenames:
+                    if filename.endswith((".!qB", ".parts")):
+                        continue
+                    path = os.path.join(directory, filename)
+                    validate_path(path, root, include_root=False)
+                    current = os.lstat(path)
+                    if not os.path.isfile(path) or os.path.islink(path):
+                        raise SafetyError("成人源包含非普通文件")
+                    rows.append((os.path.relpath(path, entry).replace(os.sep, "/"),
+                                 current.st_dev, current.st_ino, current.st_size,
+                                 getattr(current, "st_mtime_ns", int(current.st_mtime * 1e9))))
+                    collected.append(path)
+        elif os.path.isfile(entry):
+            rows = [(name, st.st_dev, st.st_ino, st.st_size,
+                     getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))]
+            collected = [entry]
+        else:
+            raise SafetyError("成人源不是普通文件或目录")
+        if not rows:
+            return "", collected
+        payload = json.dumps(sorted(rows), ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest(), collected
+
+    def _adult_source_manifest(self, name):
+        """清单指纹（兼容口）：只取 _adult_source_scan 的指纹部分。"""
+        return self._adult_source_scan(name)[0]
+
+    def _adult_dest_plan(self, name, code, files, is_dir, src_entry,
+                         identity=None, tv_form=False):
+        """The landing plan for one entry: (dest_dir, dest_rels).
+
+        dest_rels maps each source file to its library-side
+        relative name. Extracted from _adult_process_entry so
+        the residue gate can recompute the plan when it adopts
+        a code for an entry that entered planning code-less
+        (RT16). ``identity`` is the code-less counterpart: a
+        western conclusion's scraped title, which names the
+        folder and the video stems exactly as a code names a
+        coded entry's (RT22). Raises SafetyError for an unsafe
+        destination; the caller formats the failure.
+        """
+        lib_root = self._adult_library_root
+        dest_dir = os.path.join(
+            lib_root, adult_folder_name(name, code, identity))
+        validate_path(dest_dir, lib_root, include_root=False)
+        # 库侧文件名按主流刮削方案归一：带番号条目的视频改纯番号名
+        # （单文件用番号本身，多文件按原名排序编号 -CD1、-CD2；
+        # tv_form 时改按集号命名，见下面的剧集形分支），字幕
+        # 附属文件跟随对应视频改名；下载侧是做种文件，名字不动
+        # （硬链接两边名字本来就独立，台账按 inode 记账不受影响）。
+        # 无番号条目没有可依的番号，保持原名——欧美条目例外：刮削
+        # 结论的标题就是它的身份（identity），与番号同口径归一。
+        def _rel_of(source):
+            return os.path.relpath(source, src_entry) if is_dir else os.path.basename(source)
+
+        base = code or identity
+        dest_rels = {}
+        if base:
+            videos = [p for p in sorted(files)
+                      if os.path.splitext(p)[1].lower() in self._ADULT_VIDEO_EXTS]
+            new_stems = {}
+            if len(videos) == 1:
+                new_stems[videos[0]] = base
+            elif tv_form:
+                # 剧集形（RT36）：结论已定的多分片作品按集号
+                # 命名——本篇 S01E01..、特典 S00E01..，分类看
+                # 下载侧原名（卖家自己的分法）。文件夹名仍是
+                # 身份本身，一个作品一个文件夹。
+                part_names = [
+                    os.path.splitext(os.path.basename(video))[0]
+                    for video in videos]
+                for video, (season, episode) in zip(
+                        videos, episode_assignments(part_names)):
+                    new_stems[video] = episode_stem_name(
+                        base, season, episode)
+            else:
+                for index, video in enumerate(videos, 1):
+                    new_stems[video] = f"{base}-CD{index}"
+            match_order = sorted(
+                ((p, os.path.splitext(os.path.basename(p))[0]) for p in videos),
+                key=lambda kv: -len(kv[1]))
+            for source in files:
+                rel = _rel_of(source)
+                folder = os.path.dirname(rel)
+                ext = os.path.splitext(source)[1]
+                if source in new_stems:
+                    new_name = new_stems[source] + ext
+                else:
+                    stem = os.path.splitext(os.path.basename(source))[0]
+                    new_name = None
+                    # 跟随改名只给字幕（审查 P0-2）：种子自带的
+                    # poster.jpg / cover.jpg / movie.nfo 等附属文件若也
+                    # 按视频 stem 改名，会被改成 <番号>.jpg / <番号>.nfo，
+                    # 与刮削预置的背景图和随后落盘的同名 NFO 撞名，整条
+                    # 整理回滚。非字幕附属一律保持原名。
+                    if ext.lower() in self._ADULT_SUBTITLE_EXTS:
+                        for video, video_stem in match_order:
+                            if stem == video_stem or (
+                                stem.startswith(video_stem)
+                                and stem[len(video_stem):len(video_stem) + 1] in (".", "_", "-", " ")
+                            ):
+                                new_name = new_stems[video] + stem[len(video_stem):] + ext
+                                break
+                        if new_name is None and len(videos) == 1:
+                            tail = stem[stem.index("."):] if "." in stem else ""
+                            new_name = base + tail + ext
+                    if new_name is None:
+                        new_name = os.path.basename(source)
+                dest_rels[source] = os.path.join(folder, new_name) if folder else new_name
+            taken = set()
+            for source in sorted(files):
+                if dest_rels[source] in taken:
+                    dest_rels[source] = _rel_of(source)
+                taken.add(dest_rels[source])
+        else:
+            dest_rels = {source: _rel_of(source) for source in files}
+        return dest_dir, dest_rels
+
+    def _adult_gate_lookup(self, lookup):
+        """Run one JavDB lookup under the organize gate's account
+        discipline （审查 P1-1): the global rate-limit pause, the
+        serving account's title slot, per-account success/failure
+        accounting and rotation — the same doors the scrape pass
+        keeps, so the organize path (a manual run-once above all)
+        can never burst an account into a ban. Returns
+        (outcome, payload): ("meta", meta) on a hit, ("miss",
+        None) on a definite miss, ("deferred", reason) when the
+        lookup could not run or errored — unresolved is never a
+        miss, and the caller leaves the entry un-landed."""
+        if time.time() < float(
+                self._state.get("adult_scrape_global_retry_at", 0) or 0):
+            return "deferred", "JavDB 限流冷却中，暂不入库"
+        served_by = self._adult_peek_user()
+        if served_by is None:
+            return "deferred", "JavDB 账号都在冷却中，暂不入库"
+        self._adult_current_user = served_by
+        self._adult_wait_title_slot(served_by)
+        try:
+            found = lookup()
+        except JavDBRateLimitError as exc:
+            retry_after = max(float(exc.retry_after or 300), 60)
+            with _state_guard(self):
+                self._state["adult_scrape_global_retry_at"] = \
+                    time.time() + retry_after
+            self._notify(
+                "浣熊 · JavDB 限流",
+                f"JavDB 请求受限，将在约 {int(retry_after)} 秒后重试。")
+            self._adult_rotate_account()
+            return "deferred", "JavDB 限流，暂不入库"
+        except Exception as exc:
+            self._adult_note_scrape_failure(served_by)
+            self._adult_rotate_account()
+            return ("deferred",
+                    f"刮削暂不可用（{type(exc).__name__}），暂不入库")
+        self._adult_note_scrape_success(served_by)
+        # 本条的搜索已用完当前账号：轮巡到下一个账号，下一条
+        # 入库从新账号开始（v0.9.86 多账号轮巡）。
+        self._adult_rotate_account()
+        return ("meta", found) if found else ("miss", None)
+
+    def _adult_process_entry(self, name, prefetched=None):
+        """整理一个条目，返回 (状态, 清单指纹, 番号, 文件数, 刮削预取,
+        延迟落盘计划)。计划随返回值显式传递（主-14），不再借实例
+        属性在方法之间接力。prefetched 是整理扫描段同一轮一次遍历
+        的结果 (清单指纹, 文件列表)（发现 5）：给了就直接复用、
+        本方法内不再走源目录；没给（独立调用）才自己扫一遍。"""
+        if not self._side_effects_allowed():
+            return "blocked", "安全状态下不执行整理", None, 0, None, []
+        dl_root = self._adult_download_root
+        lib_root = self._adult_library_root
+        if not self._validated_pair("成人", dl_root, lib_root):
+            return "blocked", "成人目录未通过路径检查", None, 0, None, []
+        src_entry = os.path.join(dl_root, name)
+        try:
+            validate_path(src_entry, dl_root, include_root=False)
+            if prefetched is not None:
+                manifest, files = prefetched
+            else:
+                manifest, files = self._adult_source_scan(name)
+            if not manifest:
+                return "failed", "里面没有文件", None, 0, None, []
+            is_dir = os.path.isdir(src_entry)
+        except (OSError, SafetyError) as exc:
+            return "failed", f"成人源路径无法安全读取：{exc}", None, 0, None, []
+        if not files:
+            return "failed", "里面没有文件", None, 0, None, []
+        code = self._adult_code_of(name)
+        conflict = adult_code_conflict(name) if code else None
+        if conflict:
+            # 筛选绊线（v2 #8）：条目名里有两个不同的番号，第一个
+            # 命中可能指向另一部片——写错正式结论是最贵的错误。
+            # 整条降为低置信：按无番号整理，不查库、也不走文件
+            # 名番号救援；留痕一行，落盘侧 apply 还会同闸再验。
+            self._audit(
+                "adult_screen_lowconf", name,
+                f"条目名含两个不同番号（{code} 与 {conflict}），"
+                "降为低置信，按无番号整理")
+            code = None
+        if not code and conflict is None:
+            codes = []
+            for path in files:
+                if os.path.splitext(path)[1].lower() in self._ADULT_VIDEO_EXTS:
+                    candidate = self._adult_code_of(os.path.basename(path))
+                    if candidate and candidate not in codes:
+                        codes.append(candidate)
+            if len(codes) == 1:
+                code = codes[0]
+            # 文件里有多个番号（如合集）时按条目原名归档，与旧版行为一致，不拒绝整理
+        try:
+            dest_dir, dest_rels = self._adult_dest_plan(
+                name, code, files, is_dir, src_entry)
+        except SafetyError as exc:
+            return "failed", f"成人目标目录不安全：{exc}", code, 0, None, []
+        # 飞牛「优先本地图片」只认视频同目录下的 <视频文件名>-poster.jpg
+        # （海报）与 <视频文件名>.jpg（背景图），且只在条目初次构建那一
+        # 刻读一次：图片必须赶在视频硬链接落地之前就位，事后补放不会
+        # 被追认。JavDB 封面是横向包装图（背面+书脊+正面），海报位是
+        # 纵向的，所以 -poster.jpg 只裁右边的正面封面，.jpg 放整张横图
+        # 作背景并兼作存档。emby 配置下另以硬链接补 folder.jpg /
+        # poster.jpg / backdrop.jpg 供 Emby 读取（见 mediaprofile）。
+        # 入库闸门（feng 2026-11-29 定，从流程上杜绝未处理刮削的资源
+        # 进硬链接目录）：带番号条目先把刮削结论定下来才允许硬链接
+        # ——刮到正式信息、或确认未收录（走兜底），都算处理完毕，
+        # 结论随整理结果交给整理扫描在同一轮里落盘；刮削出错（网络、
+        # 登录态失效等）属于未决，本轮不入库、记失败退避后重试。
+        # 刮削未配置（没填账号密码）时不设闸。
+        resolved = None
+        western_identity = None
+        if code and self._adult_category(name, code) == "domestic" \
+                and self._adult_javrate_available():
+            # 国产直查 Javrate（feng 2026-12-03 品类直查口径）：
+            # 不查 JavDB（对国产近乎零收录，还白耗轮巡账号的
+            # 风控额度）、不查 TPDB（已实证近乎零收录）。Javrate
+            # 明确未收录才算结论已定（走兜底）；Javrate 出错属于
+            # 未决，本轮不入库、下轮再来，与其他源的闸门语义
+            # 一致。Javrate 不可用（curl_cffi 依赖缺失）时不设
+            # 闸，与刮削未配置时同理。
+            try:
+                jr_meta = self._adult_javrate(code)
+            except Exception as exc:
+                return ("deferred",
+                        f"Javrate 暂不可用（{type(exc).__name__}），暂不入库",
+                        code, 0, None, [])
+            resolved = ("meta", jr_meta) if jr_meta else ("miss", None)
+        elif code and self._adult_scrape_configured():
+            # 入库闸门与刮削扫描同一套标题级纪律（审查 P1-1）：
+            # 全局限流冷却、该账号 5 秒标题槽、连续失败熔断此前
+            # 只活在刮削 pass 里，整理路径（尤其手动「立即整理
+            # 一次」limit=999）直调刮削全部绕过，请求节奏只剩
+            # 3 秒请求闸——正是账号被风控的形状。三道门在这里
+            # 补齐，口径与 _adult_scrape_pass 逐项对齐；过不了门
+            # 的条目按未决处理，本轮不入库、下轮再来。
+            outcome, payload = self._adult_gate_lookup(
+                lambda: self._adult_scrape_routed(name, code))
+            if outcome == "deferred":
+                return "deferred", payload, code, 0, None, []
+            resolved = (outcome, payload)
+        # 欧美条目没有番号，上面那道 JavDB 闸门与它无关：它的刮削
+        # 结论在 ThePornDB 上定（JavDB 对欧美是确定的零覆盖）。
+        # 备用源没配时不设闸（与 JavDB 未配置时同理）；备用源出
+        # 错属于未决，本轮不入库、下轮再来；令牌被拒按未启用
+        # 处理（_adult_tpdb_scene 内部已吞），不会把条目卡死。
+        # 结论在本闸门里定全（TPDB → 原站层）：欧美条目的库内身
+        # 份是刮到的标题（RT22），文件夹与视频 stem 都由它定，
+        # 身份必须赶在落盘计划定型之前定下来——与创作者闸门同
+        # 形，落盘步只消费结论。两源都未命中时结论是文件名兜
+        # 底，其标题同样在此定下、随 ("miss", …) 载荷交给落盘
+        # 步，落盘步按同一身份落盘（它内部重走原站层只是复核，
+        # 结论标题若与计划身份不同，以计划身份落盘、待日后重
+        # 刮再对齐，绝不让资源与视频分家）。
+        if not code and resolved is None \
+                and self._adult_tpdb_enabled() \
+                and self._adult_category(name, None) == "western":
+            try:
+                western_meta = self._adult_tpdb_scene(name)
+            except Exception as exc:
+                return ("deferred",
+                        f"备用源暂不可用（{type(exc).__name__}），暂不入库",
+                        code, 0, None, [])
+            if western_meta is None:
+                # 原站层在闸门里先问：时长从下载侧源文件探（库
+                # 侧视频此刻还没落盘，_adult_frame_source 本就
+                # 回退下载侧）。原站层失败照旧是安静的 None，
+                # 不改变未决语义——落盘步会按同一链条复核。
+                western_meta = self._adult_site_lookup(
+                    name, self._adult_local_duration(name, []))
+            if western_meta is not None:
+                resolved = ("meta", western_meta)
+                western_identity = western_identity_name(
+                    western_meta.get("title"))
+            else:
+                western_identity = western_identity_name(
+                    western_fallback_meta(name).get("title"))
+                resolved = ("miss", {"identity": western_identity}
+                            if western_identity else None)
+            if western_identity:
+                try:
+                    dest_dir, dest_rels = self._adult_dest_plan(
+                        name, None, files, is_dir, src_entry,
+                        identity=western_identity)
+                except SafetyError as exc:
+                    return ("failed",
+                            f"成人目标目录不安全：{exc}",
+                            code, 0, None, [])
+        if not code and resolved is None \
+                and self._adult_creator_for(name) is not None \
+                and self._adult_javrate_available():
+            # 创作者路线闸门（RT16）：签名形条目此前没有闸门，
+            # 视频裸链接先进库，刮削扫描随后才把封面与 NFO 写到
+            # 已存在的视频旁边——飞牛早已按裸视频建条目且永不
+            # 重读。与其他路线同一框架：结论在整理轮先定，落盘
+            # 步备齐资源后才建链。镜像无结论是平台阶梯的等待
+            # 态、不是终局：条目留在下载侧按 30 天节奏等
+            # （adult_organize_hold），不裸奔进库；镜像出错属
+            # 未决，按失败退避下轮再来。镜像通道不可用（指纹
+            # 依赖缺失）时不设闸，与其他源不可用时同理。
+            signature = self._adult_creator_for(name)
+            outcome, payload = self._adult_myfans_detailed(
+                signature,
+                self._adult_creator_known_account(signature["creator"]))
+            if outcome == "error":
+                return ("deferred",
+                        "创作者平台镜像暂不可用，暂不入库",
+                        code, 0, None, [])
+            if outcome == "miss":
+                hold = self._state.setdefault(
+                    "adult_organize_hold", {})
+                hold[name] = time.time() + FALLBACK_RETRY_SECONDS
+                return ("deferred",
+                        "创作者平台暂无结论，按平台节奏等待，暂不入库",
+                        code, 0, None, [])
+            resolved = ("meta", payload)
+        residue_stamp = None
+        if not code and resolved is None \
+                and self._adult_scrape_configured() \
+                and self._adult_creator_for(name) is None:
+            token = residue_search_token(name)
+            if token:
+                # 残差路线闸门（RT16）：无番号的日本向未知条目
+                # 此前裸链接先进库，JavDB 命中要等刮削扫描，命
+                # 中时资源只能写在已存在的视频旁边。与番号闸门
+                # 同一套账号纪律、用原始 token 不变形查一次：
+                # 命中即采纳 token 为番号、按番号重算落盘计划，
+                # 结论随本轮落盘步备齐资源后才建链；明确未命中
+                # 属无结论——按既定设计裸入库 + 30 天阶梯复查
+                # （戳记在落盘成功后登记、随 done 记录保留）；
+                # 源出错属未决。创作者签名形不走这条（其日期
+                # 串会被误读成 token），与刮削扫描的分发序一致。
+                outcome, payload = self._adult_gate_lookup(
+                    lambda: self._adult_scrape(token))
+                if outcome == "deferred":
+                    return "deferred", payload, code, 0, None, []
+                if outcome == "meta":
+                    code = token
+                    try:
+                        dest_dir, dest_rels = self._adult_dest_plan(
+                            name, code, files, is_dir, src_entry)
+                    except SafetyError as exc:
+                        return ("failed",
+                                f"成人目标目录不安全：{exc}",
+                                code, 0, None, [])
+                    resolved = ("meta", payload)
+                    self._audit(
+                        "adult_residue_hit", name,
+                        f"残差 JavDB 精确命中，采纳番号 {token}")
+                else:
+                    residue_stamp = \
+                        time.time() + FALLBACK_RETRY_SECONDS
+                    self._audit(
+                        "adult_residue_miss", name,
+                        f"残差 JavDB 查询（{token}）无定论，"
+                        "裸整理加阶梯复查")
+        # 剧集形落盘计划（RT36）：本轮有结论落盘（resolved 非
+        # 空）且带身份、多分片的条目，落盘计划改按集号命名。
+        # 结论的种类（正式 / AVE / 兜底）要到落盘步内部才分
+        # 晓，而「一份同名 NFO 一部电影卡」的病对任何带插件
+        # NFO 的多分片作品都成立（RT34），故触发点是「有结论
+        # 落盘」而非某个源。无结论裸落盘（刮削未配置等）保持
+        # -CD 命名不变；日后结论落盘时由改名对齐转剧集形。
+        # 文件夹名不随形状变——身份即文件夹名。
+        tv_form = False
+        if resolved is not None:
+            plan_videos = [p for p in files
+                           if os.path.splitext(p)[1].lower()
+                           in self._ADULT_VIDEO_EXTS]
+            if (code or western_identity) and len(plan_videos) > 1:
+                try:
+                    dest_dir, dest_rels = self._adult_dest_plan(
+                        name, code, files, is_dir, src_entry,
+                        identity=western_identity, tv_form=True)
+                    tv_form = True
+                except SafetyError as exc:
+                    return ("failed",
+                            f"成人目标目录不安全：{exc}",
+                            code, 0, None, [])
+        # 保留产物名（审查 P0-2 第二道防线，RT16 统一完备化）：
+        # 刮削结论已定时，落盘步拥有的文件名一律保留——每个视频
+        # stem 的同名 NFO、海报（-poster.jpg）、背景图（.jpg）、
+        # fanart（-fanart.jpg）与文件夹级 movie.nfo，emby
+        # 配置另加 poster.jpg / backdrop.jpg / folder.jpg。种子
+        # 自带的同名附属文件链到这些位置必然撞名——在链接循环
+        # 里跳过它并记日志，绝不让一个附属文件把整条整理拖进
+        # 回滚。旧顺序下附属文件先于落盘步链接、靠落盘步的替换
+        # 与清理兜底；资源先行（RT16）后落盘步先写、计划后链，
+        # 保留必须先于计划完备，完备集按落盘计划的 stem 推导，
+        # 带番号与无番号结论同一口径。
+        reserved_dests = set()
+        if resolved is not None:
+            for source in files:
+                if os.path.splitext(source)[1].lower() \
+                        not in self._ADULT_VIDEO_EXTS:
+                    continue
+                stem_path = os.path.splitext(
+                    os.path.join(dest_dir, dest_rels[source]))[0]
+                for suffix in (".nfo", "-poster.jpg", ".jpg",
+                               "-fanart.jpg"):
+                    reserved_dests.add(stem_path + suffix)
+            reserved_dests.add(os.path.join(dest_dir, "movie.nfo"))
+            if tv_form:
+                # 剧集形的系列级产物同样先行保留：tvshow.nfo、
+                # 文件夹名 stem 的海报对与文件夹级海报名——
+                # 种子自带同名文件链到这些位置会与落盘步产物
+                # 撞名，同一口径跳过。
+                series_stem = os.path.join(
+                    dest_dir, os.path.basename(dest_dir))
+                for suffix in ("-poster.jpg", ".jpg", "-fanart.jpg"):
+                    reserved_dests.add(series_stem + suffix)
+                reserved_dests.add(
+                    os.path.join(dest_dir, "tvshow.nfo"))
+                for folder_art in ("poster.jpg", "folder.jpg",
+                                   "backdrop.jpg"):
+                    reserved_dests.add(
+                        os.path.join(dest_dir, folder_art))
+            from .mediaprofile import PROFILE_EMBY
+            if getattr(self, "_media_profile", "feiniu") == PROFILE_EMBY:
+                for emby_name in ("poster.jpg", "backdrop.jpg",
+                                  "folder.jpg"):
+                    reserved_dests.add(os.path.join(dest_dir, emby_name))
+        # 国产 Javrate 命中不走 JAV 封面管线的预置：DMM/AVE
+        # 查证与 1200px 门槛对国产官方封面（最大 700×394）无
+        # 意义，封面由落盘步的 Javrate 专用分支原图放置（feng
+        # 2026-12-03 17:14：官方封面优先、抽帧兜底）；两张产
+        # 物图的目标名已在上面的统一保留里防撞。
+        if code and resolved and resolved[0] == "meta" \
+                and resolved[1].get("cover") \
+                and resolved[1].get("source") != "javrate":
+            try:
+                stems = []
+                for source in sorted(files):
+                    if os.path.splitext(source)[1].lower() not in self._ADULT_VIDEO_EXTS:
+                        continue
+                    stems.append(os.path.splitext(os.path.join(dest_dir, dest_rels[source]))[0])
+                if tv_form:
+                    # 剧集形（RT36）：封面预置只放系列级一份
+                    # （文件夹名 stem 的海报对），不给每集复制
+                    # 一套——飞牛逐文件建卡的病根正在于此。
+                    stems = [os.path.join(
+                        dest_dir, os.path.basename(dest_dir))]
+                # 只把封面 URL 交给管线（审计 发现11）：JavDB 封面
+                # 在管线内惰性下载——DMM pl 或 AVE 命中时字节根本
+                # 用不上，原先在管线外先全量下载、再整张丢弃。管
+                # 线真需要它时（DMM ps 命中作背景图、全落空作裁切
+                # 源）下载失败抛 JavDBProtocolError，落到下面的
+                # except 里不打封面已备标记，与原先管线外预下载失
+                # 败被吞掉的净效果一致：落盘步照常重试完整管线。
+                poster_source = self._adult_place_cover_images(
+                    stems, resolved[1]["cover"], code=code,
+                    previews=resolved[1].get("previews"), name=name)
+                # 预置成功：给刮削结论打上封面已备标记，同一轮
+                # 的落盘步据此跳过第二次封面拉取与海报管线
+                # （审查 P1-1）；预置失败走不到这里，落盘步
+                # 照常走完整管线。
+                resolved[1]["_cover_done"] = True
+                if poster_source:
+                    resolved[1]["poster_source"] = poster_source
+                if getattr(self, "_last_cover_detail", None):
+                    resolved[1]["poster_detail"] = \
+                        self._last_cover_detail
+                # 两张产物图与 Emby 文件夹级图片的目标名已在
+                # 上面的统一保留里防撞（RT16）。
+            except (OSError, SafetyError, JavDBProtocolError) as exc:
+                logger.warning(f"浣熊 成人封面预置失败（不阻塞整理） {name}: {exc}")
+                chain = getattr(self, "_cover_chain", None)
+                if chain:
+                    logger.warning(
+                        f"浣熊 封面管线诊断 {name}: "
+                        f"{chain[-6:]}")
+        links = self._state.setdefault("adult_links", {})
+        pending_links = {}
+        created_paths = []
+        deferred = []
+        try:
+            for source in sorted(files):
+                validate_path(source, dl_root, include_root=False)
+                if os.path.islink(source):
+                    raise SafetyError(f"拒绝处理符号链接：{source}")
+                rel = dest_rels[source]
+                destination = os.path.join(dest_dir, rel)
+                validate_path(destination, lib_root, include_root=False)
+                if destination in reserved_dests and (
+                    os.path.splitext(source)[1].lower()
+                    not in self._ADULT_VIDEO_EXTS
+                ):
+                    logger.warning(
+                        f"浣熊 成人整理跳过与刮削产物同名的附属文件 {name}: {rel}")
+                    continue
+                source_stat = os.lstat(source)
+                if not os.path.isfile(source) or os.path.islink(source):
+                    raise SafetyError(f"源不是普通文件：{rel}")
+                os.makedirs(os.path.dirname(destination), exist_ok=True)
+                validate_path(destination, lib_root, include_root=False)
+                # 落盘顺序（feng 2026-12-04 立规：任何时候先备齐
+                # 刮削资源，再建视频硬链接）：刮削结论已定的条目，
+                # 全部文件都先进延迟计划——整理扫描先让落盘步把
+                # NFO、海报、背景图与演员头像备齐，最后才执行计划
+                # 建链。视频是飞牛建条目的触发点（2026-11-30 定位：
+                # 视频先于 NFO 出现，飞牛会抢先按裸文件建条目且永
+                # 不重读 NFO）；字幕等附属文件与视频同批落地，不抢
+                # 先出现在资源未齐的目录里（RT16）。
+                defer = resolved is not None
+                if os.path.lexists(destination):
+                    if os.path.islink(destination):
+                        raise SafetyError(f"目标是符号链接：{rel}")
+                    destination_stat = os.lstat(destination)
+                    if (source_stat.st_dev, source_stat.st_ino) != (
+                        destination_stat.st_dev, destination_stat.st_ino
+                    ):
+                        raise SafetyError(f"目标已存在且内容身份不同：{rel}")
+                elif defer:
+                    deferred.append({
+                        "source": source,
+                        "destination": destination,
+                        "title": name,
+                        "dev": source_stat.st_dev,
+                        "ino": source_stat.st_ino,
+                    })
+                    continue
+                else:
+                    os.link(source, destination)
+                    created_paths.append((destination, source_stat.st_dev, source_stat.st_ino))
+                    destination_stat = os.lstat(destination)
+                    if (source_stat.st_dev, source_stat.st_ino) != (
+                        destination_stat.st_dev, destination_stat.st_ino
+                    ):
+                        raise SafetyError(f"硬链接身份核验失败：{rel}")
+                verify_written_file(
+                    destination, lib_root,
+                    (source_stat.st_dev, source_stat.st_ino))
+                key = f"{source_stat.st_dev}:{source_stat.st_ino}"
+                pending_links[key] = {"lib": destination, "dl": source, "title": name}
+        except (OSError, SafetyError) as e:
+            for destination, dev, ino in reversed(created_paths):
+                try:
+                    current = os.lstat(destination)
+                    if (current.st_dev, current.st_ino) == (dev, ino):
+                        os.unlink(destination)
+                except OSError:
+                    logger.error(f"浣熊 成人整理回滚失败，需要人工检查: {destination}")
+            return "failed", f"成人整理安全检查失败：{e}", code, 0, None, []
+        if residue_stamp is not None:
+            # 残差未命中的阶梯戳记：done 记录由整理扫描在本轮
+            # 落盘后统一写入，这里先登记在占位上，扫描写记录
+            # 时保留（见 _adult_organize_pass 的记录合并）。本
+            # 方法此前的任何 _save_state 都发生在这行之前，占
+            # 位不会单独落盘被误读成已整理条目。
+            stamp_entry = self._state.setdefault(
+                "adult_done", {}).setdefault(name, {})
+            stamp_entry["residue_retry_at"] = residue_stamp
+        links.update(pending_links)
+        # 必须回传真实清单指纹：整理扫描靠它判断源目录没变、跳过条目；
+        # 回传空串会让账本里的指纹永远对不上，条目被每轮扫描重做、
+        # 刮削信息（meta）也随之被反复清掉（2026-11-28 实机定位）。
+        return "done", manifest, code, len(pending_links) + len(deferred), resolved, deferred
+
+    def _adult_link_deferred(self, plan):
+        """Execute the file links an organize pass held back.
+
+        The plan carries EVERY file of a scrape-concluded entry
+        (videos, subtitles, the rest): it runs only after the
+        scrape artifacts (NFO, covers, actor thumbs) are written
+        into the library folder, so the moment a video becomes
+        visible to the media server's folder watcher, everything
+        it reads at item-creation time is already in place
+        (feng 2026-12-04: resources first, at all times). Each
+        link re-verifies the source identity captured during
+        planning; a mismatch aborts so the pass can record a
+        failure and retry later. The plan arrives as an argument
+        (主-14): it is produced by _adult_process_entry's return
+        value, never via instance state.
+        """
+        if not plan:
+            return 0
+        links = self._state.setdefault("adult_links", {})
+        linked = 0
+        for item in plan:
+            source = item["source"]
+            destination = item["destination"]
+            validate_path(source, self._adult_download_root,
+                          include_root=False)
+            validate_path(destination, self._adult_library_root,
+                          include_root=False)
+            if os.path.islink(source) or not os.path.isfile(source):
+                raise SafetyError(f"延迟链接源不是普通文件：{source}")
+            source_stat = os.lstat(source)
+            if (source_stat.st_dev, source_stat.st_ino) != (
+                    item["dev"], item["ino"]):
+                raise SafetyError("延迟链接的源文件身份已变化")
+            if os.path.lexists(destination):
+                if os.path.islink(destination):
+                    raise SafetyError("延迟链接目标是符号链接")
+                destination_stat = os.lstat(destination)
+                if (destination_stat.st_dev, destination_stat.st_ino) != (
+                        item["dev"], item["ino"]):
+                    raise SafetyError("延迟链接目标已存在且内容身份不同")
+            else:
+                os.makedirs(os.path.dirname(destination), exist_ok=True)
+                os.link(source, destination)
+                destination_stat = os.lstat(destination)
+                if (destination_stat.st_dev, destination_stat.st_ino) != (
+                        item["dev"], item["ino"]):
+                    raise SafetyError("延迟硬链接身份核验失败")
+            verify_written_file(
+                destination, self._adult_library_root,
+                (item["dev"], item["ino"]))
+            key = f"{item['dev']}:{item['ino']}"
+            links[key] = {"lib": destination, "dl": source,
+                          "title": item["title"]}
+            linked += 1
+        return linked
+
+    def _adult_effective_stems(self, lib_dir, stems_override):
+        """Stems the scrape-apply step should write artifacts for:
+        videos already in the folder, plus any planned stems whose
+        videos are deliberately not linked yet (video-last ordering).
+        """
+        walked = self._adult_lib_stems(lib_dir)
+        if not stems_override:
+            return walked
+        return sorted(set(walked) | set(stems_override))
+
+    @_pass_serialized("_adult_pass_lock")
+    def _adult_organize_pass(self, limit=5):
+        if self._adult_org_busy or not self._adult_ready or not self._side_effects_allowed():
+            return
+        if not self._validated_pair("成人", self._adult_download_root, self._adult_library_root):
+            return
+        self._adult_org_busy = True
+        try:
+            if not self._side_effects_allowed():
+                return
+            root = self._adult_download_root
+            done = self._state.setdefault("adult_done", {})
+            failed = self._state.setdefault("adult_failed", {})
+            try:
+                names = sorted(n for n in os.listdir(root)
+                               if os.path.isdir(os.path.join(root, n))
+                               or os.path.splitext(n)[1].lower() in self._ADULT_VIDEO_EXTS)
+            except OSError:
+                return
+            # 闸门等待态的垃圾回收：源条目已消失的 hold 随之
+            # 作废，不让账本为不存在的条目留行（RT16）。
+            holds = self._state.get("adult_organize_hold") or {}
+            for held_name in list(holds):
+                if held_name not in names:
+                    holds.pop(held_name, None)
+            todo = []
+            scanned = {}
+            for n in names:
+                try:
+                    # 一次遍历同时拿指纹与文件列表（发现 5）：指纹
+                    # 在这里判「源目录变没变」，文件列表留给 process
+                    # 随参数复用，同一轮不再重走源目录。
+                    scan = self._adult_source_scan(n)
+                except (OSError, SafetyError) as exc:
+                    entry = failed.setdefault(n, {"count": 0})
+                    entry["count"] = min(int(entry.get("count", 0)) + 1, 12)
+                    entry["reason"] = str(exc)[:120]
+                    entry["retry_at"] = time.time() + min(300 * (2 ** (entry["count"] - 1)), 86400)
+                    continue
+                manifest = scan[0]
+                recorded = done.get(n)
+                retry = float(failed.get(n, {}).get("retry_at", 0) or 0)
+                if recorded and "manifest" not in recorded:
+                    # 旧版账本没有清单指纹：按当前源目录清单补登，
+                    # 不重做整理、不注销配对（否则升级后首轮扫描会把整本账注销掉）
+                    recorded["manifest"] = manifest
+                    failed.pop(n, None)
+                    continue
+                if recorded and recorded.get("manifest") == manifest \
+                        and not recorded.get("organize_incomplete"):
+                    # 已登记且源目录没变：若还挂着失败记录，那是旧账，一并清掉
+                    # （organize_incomplete 的条目是上轮整理在视频落盘前
+                    # 中断留下的，账面完成但视频可能还没进库，必须重做，
+                    # 见 _adult_organize_pass 的落盘顺序说明）
+                    failed.pop(n, None)
+                    continue
+                if retry and time.time() < retry:
+                    continue
+                hold_until = float(
+                    (self._state.get("adult_organize_hold") or {}
+                     ).get(n, 0) or 0)
+                if hold_until and time.time() < hold_until:
+                    # 闸门等待态（如创作者平台暂无结论的 30 天
+                    # 节奏）：条目留在下载侧，期满自动重进整理。
+                    continue
+                todo.append(n)
+                scanned[n] = scan
+            # 公平排序（RT27）：失败条目按上次尝试的先后排，
+            # 从没失败过的新条目（retry_at=0）排最前。原先纯
+            # 字母序下，5 部永久失败的片子占满每轮的 limit 个
+            # 名额，第 6 部（SSNI-497）永远轮不上、被饿死。
+            todo.sort(key=lambda n: (
+                float(failed.get(n, {}).get("retry_at", 0) or 0), n))
+            results = []
+            changed = False
+            for name in todo[:limit]:
+                # Review 主-5: snapshot the old pairings and done
+                # record BEFORE unregistering them. They used to be
+                # dropped up front, so a redo that then deferred or
+                # failed left files present on both sides with no
+                # pairing registered — deletion detection was blind
+                # to them until the next bootstrap rebuild.
+                saved_done = None
+                saved_pairs = {}
+                if name in done:
+                    # 只有真正轮到重做的条目才注销它的旧配对；
+                    # 没轮到的条目账本原样保留，一轮扫描最多动 limit 个条目
+                    saved_done = done.pop(name, None)
+                    for key, pair in list(self._state.get("adult_links", {}).items()):
+                        if pair.get("title") == name:
+                            saved_pairs[key] = \
+                                self._state["adult_links"].pop(key, None)
+                try:
+                    status, manifest, code, nfiles, resolved, deferred = \
+                        self._adult_process_entry(name, scanned.get(name))
+                except Exception as exc:
+                    status, manifest, code, nfiles, resolved, deferred = \
+                        "failed", f"整理异常：{exc}", None, 0, None, []
+                if status != "done":
+                    # Redo did not complete: put the snapshot back so
+                    # the ledger matches the files still on disk.
+                    if saved_done is not None:
+                        done[name] = saved_done
+                    if saved_pairs:
+                        self._state.setdefault(
+                            "adult_links", {}).update(saved_pairs)
+                if status == "done":
+                    # Review 主-4: the done record is stamped with an
+                    # explicit incomplete marker BEFORE the scrape
+                    # apply runs, and the marker is only cleared after
+                    # the deferred video links land. _adult_scrape
+                    # saves state mid-apply (direct route), so a crash
+                    # in that window used to persist a clean-looking
+                    # done record whose manifest then made every later
+                    # pass skip the entry — with the video never
+                    # linked. The scan phase redoes marked entries.
+                    record = {"code": code, "files": nfiles,
+                              "manifest": manifest, "ts": int(time.time()),
+                              "organize_incomplete": True}
+                    # 闸门在本轮登记的阶梯戳记（残差未命中的
+                    # residue_retry_at 写在 done 占位上）随新记录
+                    # 保留：整条覆盖会让刮削扫描立刻重查同一
+                    # token、破坏 30 天节奏（RT16）。
+                    placeholder = done.get(name) or {}
+                    if placeholder.get("residue_retry_at"):
+                        record["residue_retry_at"] = \
+                            placeholder["residue_retry_at"]
+                    done[name] = record
+                    prior_fail_count = int(
+                        (failed.get(name) or {}).get("count", 0) or 0)
+                    failed.pop(name, None)
+                    (self._state.get("adult_organize_hold")
+                     or {}).pop(name, None)
+                    # 视频最后落盘：先让刮削落盘步把 NFO/封面写进库
+                    # 目录，再执行被暂挂的视频硬链接；落盘步按计划中
+                    # 的目标名写 NFO（视频此刻还没出现，飞牛监测不会
+                    # 抢跑）。视频落盘失败则整条按失败记账、下轮重试。
+                    planned_stems = [
+                        os.path.splitext(d["destination"])[0]
+                        for d in deferred
+                        if os.path.splitext(d["destination"])[1].lower()
+                        in self._ADULT_VIDEO_EXTS] or None
+                    landing_error = None
+                    landing_hard = False
+                    if resolved is not None:
+                        # 闸门已在整理前定下刮削结论，这里同一轮里
+                        # 落盘（正式信息或兜底）：先把 NFO、海报、
+                        # 背景图与演员头像全部备齐，才执行延迟计划
+                        # 建链（feng 2026-12-04 立规）。落盘失败
+                        # （异常或未落定）绝不建链：条目保持未入库，
+                        # 按失败退避下轮重做——视频绝不裸奔进库
+                        # （RT16，取代旧「先建链、刮削扫描兜底」序）。
+                        apply_outcome = None
+                        try:
+                            apply_outcome = self._adult_apply_scrape(
+                                name, prefetched=resolved,
+                                stems_override=planned_stems)
+                        except Exception as exc:
+                            landing_hard = isinstance(
+                                exc, JavDBProtocolError)
+                            landing_error = (
+                                f"刮削落盘失败：{type(exc).__name__}")
+                            logger.warning(
+                                f"浣熊 成人入库刮削落盘失败 {name}: "
+                                f"{type(exc).__name__}")
+                        if landing_error is None and apply_outcome \
+                                not in ("ok", "fallback"):
+                            landing_error = (
+                                f"刮削落盘未完成（结果 {apply_outcome}）")
+                    if landing_error is None and deferred:
+                        try:
+                            self._adult_link_deferred(deferred)
+                        except Exception as exc:
+                            landing_error = f"视频落盘失败：{exc}"
+                    if landing_error is not None:
+                        done.pop(name, None)
+                        e = failed.setdefault(
+                            name, {"count": prior_fail_count})
+                        e["count"] = min(int(e.get("count", 0)) + 1, 12)
+                        e["reason"] = landing_error[:120]
+                        e["retry_at"] = time.time() + min(
+                            300 * (2 ** (e["count"] - 1)), 86400)
+                        logger.warning(
+                            f"浣熊 成人入库未完成 {name}: {landing_error}")
+                        if landing_hard:
+                            # 线路级熔断（RT27）：落盘阶段连续多部
+                            # 撞上 JavDB 协议错误，说明是线路/源侧
+                            # 的硬故障而非单片问题——复用刮削侧的
+                            # 全局暂停戳记整线停 2 小时，而不是每
+                            # 12 分钟把同一批片再撞一遍（2026-12-05
+                            # 全天风暴的教训）。任一落盘成功即清零。
+                            streak = int(self._state.get(
+                                "adult_landing_hard_streak", 0) or 0) + 1
+                            if streak >= 3:
+                                streak = 0
+                                pause_until = time.time() + 7200
+                                if float(self._state.get(
+                                        "adult_scrape_global_retry_at",
+                                        0) or 0) < pause_until:
+                                    self._state[
+                                        "adult_scrape_global_retry_at"
+                                    ] = pause_until
+                                logger.warning(
+                                    "浣熊 JavDB 线路熔断: 落盘阶段连续 "
+                                    "3 部协议错误，全线暂停 2 小时")
+                                self._notify(
+                                    "浣熊 · JavDB 线路暂停",
+                                    "连续多部片在落盘时撞上 JavDB 协议"
+                                    "错误，刮削线路已暂停约 2 小时，"
+                                    "到期自动恢复。")
+                            self._state[
+                                "adult_landing_hard_streak"] = streak
+                        changed = True
+                        continue
+                    # Video links have landed (or none were planned):
+                    # the entry is genuinely complete now.
+                    if name in done:
+                        done[name].pop("organize_incomplete", None)
+                    self._state["adult_landing_hard_streak"] = 0
+                    recent = self._state.setdefault("adult_recent", [])
+                    recent.append({"ts": int(time.time()), "name": name,
+                                   "code": code, "files": nfiles})
+                    del recent[:-12]
+                    results.append(f"{code or name}（{nfiles} 份文件）")
+                    self._audit("adult_organized", name,
+                                f"番号 {code or '无（按文件夹名）'}，硬链接 {nfiles} 份文件进成人库")
+                    changed = True
+                else:
+                    e = failed.setdefault(name, {"count": 0})
+                    e["count"] = min(int(e.get("count", 0)) + 1, 12)
+                    e["reason"] = manifest
+                    e["retry_at"] = time.time() + min(300 * (2 ** (e["count"] - 1)), 86400)
+                    logger.warning(f"浣熊 成人整理失败 {name}: {manifest}")
+                    changed = True
+            # 交付集巡检兜底（RT39）：本轮整理结束后，对全部
+            # 已落结论的作品复查一遍文件夹与账本交付集——任何
+            # 一条落盘路径万一漏掉了收尾对账，巡检在这里补上
+            # 并审计，不让残留靠人工发现。
+            self._adult_verify_delivered_sets()
+            if changed:
+                self._save_state()
+            if results:
+                self._notify("浣熊 · 成人整理",
+                             f"新整理了 {len(results)} 部进成人库：\n"
+                             + "\n".join(results[:8]))
+        except Exception as e:
+            logger.error(f"浣熊 成人整理异常: {e}", exc_info=True)
+        finally:
+            self._adult_org_busy = False
+            with _state_guard(self):
+                self._state["adult_last_organize"] = time.time()
+            self._save_state()
+
+    def _adult_job_entry(self):
+        run_once_skipped = False
+        try:
+            for _ in range(60):
+                if self._adult_ready:
+                    break
+                time.sleep(5)
+            # _pass_serialized 是非阻塞的：已有整理轮在飞时这一轮
+            # 会被直接跳过，而 run_once 在 finally 里随即复位——
+            # 「立即全量跑一轮」会静默丢失，只能等巡检的 600 秒
+            # 节奏慢慢补（2026-12-03 实机：7 条待整理首轮只办了
+            # 5 条，余下 2 条约 11 分钟后才被巡检轮办掉）。先等
+            # 在飞的整理轮结束再发全量轮；等满 10 分钟仍尝试一次，
+            # 若锁仍忙则保留 run_once 标志并记审计，供后续接手。
+            for _ in range(120):
+                if not self._adult_org_busy:
+                    break
+                time.sleep(5)
+            # 此锁是 RLock；先占住它再调装饰后的 pass，才能可靠
+            # 区分本次执行与非阻塞 wrapper 因忙跳过。
+            pass_lock = getattr(self, "_adult_pass_lock", None)
+            if pass_lock is not None and not pass_lock.acquire(blocking=False):
+                run_once_skipped = True
+            else:
+                try:
+                    self._adult_organize_pass(limit=999)
+                finally:
+                    if pass_lock is not None:
+                        pass_lock.release()
+        finally:
+            # 复位只许由真正跑过（或有机会跑）的实例落盘：配置
+            # 保存会连续重载两次插件，先加载的实例随即被停，
+            # 它的 job entry 若也复位，新实例读到的就是 False、
+            # 全量轮根本不会启动（2026-12-03 实机证实：flag 被
+            # 旧实例消费、队列靠巡检轮慢慢补）。停机中的实例
+            # 不复位——「立即跑一轮」还没跑成，留给接任实例。
+            if self._adult_run_once and not self._stopping:
+                if run_once_skipped:
+                    self._audit(
+                        "adult_run_once_skipped", "adult_run_once",
+                        "整理 pass 锁仍忙，保留运行标志")
+                    self._save_state()
+                else:
+                    self._adult_run_once = False
+                    try:
+                        cfg = self.get_config() or {}
+                        cfg["adult_run_once"] = False
+                        self.update_config(cfg)
+                    except Exception as e:
+                        logger.error(f"浣熊 复位 adult_run_once 失败: {e}")
+
+    @_serialized_state
+    def _adult_detect(self):
+        if self._adult_det_busy or not self._adult_ready:
+            return
+        if not self._validated_pair("成人", self._adult_download_root, self._adult_library_root):
+            return
+        self._adult_det_busy = True
+        try:
+            links = self._state.setdefault("adult_links", {})
+            pend = self._state.setdefault("adult_pending", [])
+            pend_keys = {p.get("key") for p in pend}
+            appr_keys = {i.get("key") for i in self._state.get("pending_approval", [])
+                         if i.get("kind") == "adult"}
+            rejected = self._state.get("adult_rejected", {})
+            now = time.time()
+            due = now + self._delete_delay_minutes * 60
+            changed = False
+            for key in list(links.keys()):
+                pair = links[key]
+                lib_ok = os.path.exists(pair["lib"])
+                dl_ok = os.path.exists(pair["dl"])
+                if lib_ok and dl_ok:
+                    stale = [p for p in pend if p.get("key") == key]
+                    if stale:
+                        pend[:] = [p for p in pend if p.get("key") != key]
+                        changed = True
+                    if self._purge_stale_approvals("adult", key):
+                        changed = True
+                    continue
+                if not lib_ok and not dl_ok:
+                    links.pop(key, None)
+                    pend[:] = [p for p in pend if p.get("key") != key]
+                    self._purge_stale_approvals("adult", key)
+                    changed = True
+                    continue
+                if pair.get("delete_rejected"):
+                    continue
+                if key in pend_keys or key in appr_keys:
+                    continue
+                if key in rejected and now - float(rejected.get(key, 0)) < 30 * 86400:
+                    continue
+                if not lib_ok:
+                    target = pair["dl"]
+                    evidence = ("成人库里这份已经删了，成人下载目录里"
+                                "对应的原件跟着删，腾出空间")
+                    scene = self.SCENE_ADULT_LIBRARY_DELETED
+                else:
+                    target = pair["lib"]
+                    evidence = ("成人下载目录里这份已经不在了，"
+                                "成人库里的整理份跟着删")
+                    scene = self.SCENE_ADULT_DOWNLOAD_DELETED
+                pend.append({"id": uuid.uuid4().hex, "kind": "adult", "key": key,
+                             "twin": target, "lib": pair["lib"], "dl": pair["dl"],
+                             "detected": now, "due": due, "evidence": evidence,
+                             "reason": evidence, "scene": scene})
+                pend_keys.add(key)
+                changed = True
+                logger.info(f"浣熊 成人联动待删: {target}")
+            if changed:
+                self._save_state()
+        except Exception as e:
+            logger.error(f"浣熊 成人删除侦测异常: {e}", exc_info=True)
+        finally:
+            self._adult_det_busy = False
+            self._state["adult_last_detect"] = time.time()
+            self._save_state()
+
+    def _adult_gates_pass(self, item):
+        key = item.get("key")
+        lib, dl = item.get("lib"), item.get("dl")
+        if not isinstance(key, str) or not lib or not dl:
+            return False, "成人待删项缺少配对记录"
+        live = self._state.get("adult_links", {}).get(key)
+        if isinstance(live, dict) and (live.get("lib") != lib or live.get("dl") != dl):
+            return False, "成人配对账本与待删项不一致"
+        # 账本里没有这条配对不作为否决理由：整理重做会先注销旧配对，
+        # 待删项自带的配对记录就是侦测当时的登记快照；账本缺席时以它
+        # 为准，后面的磁盘实况核验（源文件须已消失、目标身份须与登记
+        # 一致、目标须为唯一链接）负责兜底。
+        pair = {"lib": lib, "dl": dl}
+        if not self._validated_pair("成人", self._adult_download_root, self._adult_library_root):
+            return False, "成人目录配置未通过安全检查"
+        twin = item.get("twin")
+        if twin == pair.get("dl"):
+            source, root = pair.get("lib"), self._adult_download_root
+        elif twin == pair.get("lib"):
+            source, root = pair.get("dl"), self._adult_library_root
+        else:
+            return False, "待删目标不属于登记配对"
+        if not is_within(twin, root, include_root=False) or not source or not is_within(source, self._adult_library_root if twin == pair.get("dl") else self._adult_download_root, include_root=False):
+            return False, "成人待删路径超出允许目录"
+        if os.path.lexists(source):
+            return False, "配对文件已恢复"
+        try:
+            expected = parse_identity_key(key)
+            validate_path(twin, root, include_root=False)
+            other_root = self._adult_library_root if twin == pair.get("dl") else self._adult_download_root
+            validate_path(source, other_root, include_root=False)
+            st = os.lstat(twin)
+            if expected != (st.st_dev, st.st_ino):
+                return False, "成人目标文件身份已变化"
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                return False, "成人目标不是唯一普通文件"
+        except FileNotFoundError:
+            return False, "成人目标已不存在"
+        except (OSError, TypeError, ValueError, SafetyError):
+            return False, "成人目标身份无法核验"
+        return True, ""
+
+    def _adult_cleanup_dirs(self, file_path):
+        cleanup_empty_dirs(file_path, [self._adult_library_root, self._adult_download_root])
+
+    def _adult_sweep_orphan_sidecars(self, lib_file, dl_file):
+        """Once an entry's LAST library video is gone, the NFO and
+        images the plugin generated for it are orphans: no media
+        server shows them, and Feiniu in particular keeps treating a
+        folder with metadata as a library entry. Remove only the files
+        this plugin writes (by exact name, under the entry folder that
+        held ``lib_file``), and only when that folder holds no video
+        anymore. Never touches the shared ``.actors`` pool — other
+        titles still reference it."""
+        if not lib_file:
+            return
+        entry_dir = os.path.dirname(lib_file)
+        try:
+            if not os.path.isdir(entry_dir):
+                return
+            walk_errors = []
+            has_video = False
+            for directory, dirs, filenames in os.walk(
+                    entry_dir, followlinks=False, onerror=walk_errors.append):
+                for child in dirs:
+                    if os.path.islink(os.path.join(directory, child)):
+                        walk_errors.append(OSError("symlinked child directory"))
+                dirs[:] = [child for child in dirs
+                           if not os.path.islink(os.path.join(directory, child))]
+                if any(os.path.splitext(name)[1].lower()
+                       in self._ADULT_VIDEO_EXTS for name in filenames):
+                    has_video = True
+                    break
+            if has_video or walk_errors:
+                return
+            validate_path(entry_dir, self._adult_library_root, include_root=False)
+        except (OSError, SafetyError):
+            return
+        stem = os.path.splitext(os.path.basename(lib_file))[0]
+        code_dir = os.path.basename(entry_dir)
+        candidates = {f"{stem}.nfo", f"{stem}-poster.jpg", f"{stem}.jpg",
+                      f"{stem}-fanart.jpg", "movie.nfo", "poster.jpg",
+                      "backdrop.jpg", "folder.jpg"}
+        # TV-form works (RT36): the series record is the
+        # folder's reason to exist once the last episode is
+        # gone, the series-level artwork sits beside it, and
+        # the episode sidecars of parts deleted earlier linger
+        # too — all plugin-written names for THIS folder's
+        # base, swept on the same exact-name discipline.
+        candidates.add("tvshow.nfo")
+        candidates.add(f"{code_dir}-poster.jpg")
+        candidates.add(f"{code_dir}.jpg")
+        candidates.add(f"{code_dir}-fanart.jpg")
+        try:
+            for name in os.listdir(entry_dir):
+                for suffix in ("-poster.jpg", "-fanart.jpg",
+                               ".nfo", ".jpg"):
+                    if name.endswith(suffix):
+                        parsed = parse_episode_stem(
+                            name[:-len(suffix)])
+                        if parsed and parsed[0] == code_dir:
+                            candidates.add(name)
+                        break
+        except OSError:
+            pass
+        removed = []
+        for name in sorted(candidates):
+            target = os.path.join(entry_dir, name)
+            try:
+                if not os.path.lexists(target) or os.path.islink(target):
+                    continue
+                validate_path(target, self._adult_library_root, include_root=False)
+                if not stat.S_ISREG(os.lstat(target).st_mode):
+                    continue
+                os.unlink(target)
+                removed.append(name)
+            except (OSError, SafetyError):
+                continue
+        if removed:
+            self._audit("adult_sidecars_removed", code_dir,
+                        f"条目视频已全部删除，清理生成的元数据/图片 {len(removed)} 个")
+        # Drop the folder itself when the plugin's files were all that
+        # was left; a user's own extra file keeps it in place.
+        try:
+            if os.path.isdir(entry_dir) and not os.listdir(entry_dir):
+                os.rmdir(entry_dir)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _adult_sidecar_stem(filename):
+        """The stem a plugin sidecar name belongs to, or None
+        when the name is not one of the plugin's sidecar shapes
+        (``<stem>.nfo`` / ``<stem>-poster.jpg`` / ``<stem>.jpg``
+        / ``<stem>-fanart.jpg``)."""
+        for suffix in _DELIVERED_SIDECAR_SUFFIXES:
+            if filename.endswith(suffix) \
+                    and len(filename) > len(suffix):
+                return filename[:-len(suffix)]
+        return None
+
+    def _adult_folder_stems(self, name, lib_dir, extra_stems=None,
+                            present_stems=None):
+        """Every video stem this work can currently claim inside
+        lib_dir: the ledger pairings' video paths, the videos on
+        disk, and the stems a landing in flight is writing for
+        (re-rooted into lib_dir by name). When present_stems is
+        given, a candidate only counts while some file with that
+        stem is actually in the folder — a rename in the same
+        landing moves every file off the old stems, and those
+        ghosts must not take part in deriving the delivery
+        shape (a -CD ghost next to the episode stems reads as
+        a mixed-form movie folder and the TV set falls out of
+        the expected set)."""
+        stems = set()
+        for pair in (self._state.get("adult_links", {})
+                     or {}).values():
+            if not isinstance(pair, dict) \
+                    or pair.get("title") != name:
+                continue
+            lib = pair.get("lib") or ""
+            if lib and is_within(lib, lib_dir) \
+                    and os.path.splitext(lib)[1].lower() \
+                    in self._ADULT_VIDEO_EXTS:
+                stems.add(os.path.splitext(lib)[0])
+        stems.update(self._adult_lib_stems(lib_dir))
+        root = os.path.normpath(lib_dir)
+        for stem in extra_stems or []:
+            if not stem:
+                continue
+            if os.path.normpath(os.path.dirname(stem)) == root:
+                stems.add(stem)
+            else:
+                stems.add(os.path.join(lib_dir,
+                                       os.path.basename(stem)))
+        if present_stems is not None:
+            stems = {stem for stem in stems
+                     if os.path.basename(stem) in present_stems}
+        return sorted(stems)
+
+    def _adult_expected_delivered(self, name, lib_dir, stems):
+        """The library files this work's current delivery is
+        responsible for inside lib_dir: every ledger pairing
+        that lands here, plus the plugin-written files of the
+        delivery shape the folder now takes. TV form: tvshow.nfo
+        + per-episode NFOs + ONE series poster set + the folder
+        aliases (under the Emby profile the series jacket lives
+        on as -fanart.jpg instead of <base>.jpg — the alias step
+        unlinks the Feiniu name there). Movie form: per-stem
+        NFO/poster/jacket, plus the Emby profile's fanart,
+        movie.nfo and folder-level names."""
+        from .mediaprofile import PROFILE_EMBY
+        emby = getattr(self, "_media_profile", "feiniu") \
+            == PROFILE_EMBY
+        expected = set()
+        for pair in (self._state.get("adult_links", {})
+                     or {}).values():
+            if not isinstance(pair, dict) \
+                    or pair.get("title") != name:
+                continue
+            lib = pair.get("lib") or ""
+            if lib and is_within(lib, lib_dir):
+                expected.add(lib)
+        episode_map = self._adult_episode_map(lib_dir, stems)
+        if episode_map:
+            expected.add(os.path.join(lib_dir, "tvshow.nfo"))
+            for stem in episode_map:
+                expected.add(stem + ".nfo")
+            series = os.path.join(
+                lib_dir,
+                os.path.basename(os.path.normpath(lib_dir)))
+            expected.add(series + "-poster.jpg")
+            if emby:
+                expected.add(series + "-fanart.jpg")
+            else:
+                expected.add(series + ".jpg")
+            for art in ("poster.jpg", "folder.jpg", "backdrop.jpg"):
+                expected.add(os.path.join(lib_dir, art))
+        else:
+            for stem in stems:
+                expected.add(stem + ".nfo")
+                expected.add(stem + "-poster.jpg")
+                expected.add(stem + ".jpg")
+                if emby:
+                    expected.add(stem + "-fanart.jpg")
+            if emby:
+                expected.add(os.path.join(lib_dir, "movie.nfo"))
+                for art in ("poster.jpg", "folder.jpg",
+                            "backdrop.jpg"):
+                    expected.add(os.path.join(lib_dir, art))
+        return {os.path.normpath(path) for path in expected}
+
+    def _adult_plugin_attributable(self, lib_dir, path,
+                                   known_stems):
+        """Whether a sidecar-shaped file inside a work's folder
+        is provably the plugin's own production for THIS work:
+        a folder-level plugin name at the folder root, or a
+        sidecar of the folder's own base stem, of one of the
+        work's episode/CD part stems, of a part-shaped
+        derivative of the base (the legacy -CD naming), or of a
+        stem the ledger records for this work. Anything else is
+        foreign — reported, never removed."""
+        filename = os.path.basename(path)
+        if filename in _DELIVERED_FOLDER_FILES:
+            return os.path.normpath(os.path.dirname(path)) \
+                == os.path.normpath(lib_dir)
+        stem = self._adult_sidecar_stem(filename)
+        if stem is None:
+            return False
+        if stem in known_stems:
+            return True
+        base = os.path.basename(os.path.normpath(lib_dir))
+        if stem == base:
+            return True
+        parsed = parse_episode_stem(stem) \
+            or parse_cd_stem(stem)
+        if parsed and parsed[0] == base:
+            return True
+        if stem.startswith(base) and len(stem) > len(base) \
+                and stem[len(base)] in " -_([.":
+            kind, number = classify_part_name(stem)
+            if number is not None or kind == "special":
+                return True
+        return False
+
+    def _adult_reconcile_delivered(self, name, lib_dir,
+                                   stems=None, patrol=False):
+        """Converge one work's library folder to its delivered
+        set (RT39): files the plugin delivered for this work
+        that the current delivery no longer ships are removed
+        in the same operation; foreign files are never removed
+        (the patrol reports them in the audit instead). The
+        surviving set is recorded on the done record, so the
+        next landing — and the patrol backstop — compare
+        against the ledger, not against a guess. A removal that
+        fails is audited as a set mismatch, never silently
+        counted as success. Returns a summary dict, or None
+        when the reconcile cannot run."""
+        if not self._side_effects_allowed():
+            return None
+        if not lib_dir or not os.path.isdir(lib_dir):
+            return None
+        try:
+            validate_path(lib_dir, self._adult_library_root,
+                          include_root=False)
+        except (SafetyError, OSError):
+            return None
+        entry = (self._state.get("adult_done") or {}).get(name)
+        try:
+            present = []
+            for root, _dirs, filenames in os.walk(lib_dir):
+                for filename in filenames:
+                    present.append(os.path.join(root, filename))
+        except OSError:
+            return None
+        present_stems = set()
+        for path in present:
+            filename = os.path.basename(path)
+            present_stems.add(os.path.splitext(filename)[0])
+            sidecar = self._adult_sidecar_stem(filename)
+            if sidecar:
+                present_stems.add(sidecar)
+        derived = self._adult_folder_stems(
+            name, lib_dir, stems, present_stems)
+        expected = self._adult_expected_delivered(
+            name, lib_dir, derived)
+        if isinstance(entry, dict):
+            # The ledger's recorded delivered set is the
+            # reference the invariant is stated against: a
+            # file it names is never a removal candidate, even
+            # when this landing cannot re-derive its stem (the
+            # completion backfill that recorded it ran under a
+            # different stem view).
+            for path in entry.get("delivered") or []:
+                if is_within(path, lib_dir):
+                    expected.add(os.path.normpath(path))
+        known_stems = {os.path.basename(stem) for stem in derived}
+        for pair in (self._state.get("adult_links", {})
+                     or {}).values():
+            if isinstance(pair, dict) \
+                    and pair.get("title") == name \
+                    and pair.get("lib"):
+                known_stems.add(os.path.splitext(
+                    os.path.basename(pair["lib"]))[0])
+        if isinstance(entry, dict):
+            for path in entry.get("delivered") or []:
+                if is_within(path, lib_dir):
+                    stem = self._adult_sidecar_stem(
+                        os.path.basename(path))
+                    if stem:
+                        known_stems.add(stem)
+        removed, unknown, failed = [], [], []
+        for path in present:
+            if os.path.normpath(path) in expected:
+                continue
+            if os.path.islink(path):
+                continue
+            filename = os.path.basename(path)
+            if filename not in _DELIVERED_FOLDER_FILES \
+                    and self._adult_sidecar_stem(filename) is None:
+                continue
+            if self._adult_plugin_attributable(
+                    lib_dir, path, known_stems):
+                try:
+                    validate_path(
+                        path, self._adult_library_root,
+                        include_root=False)
+                    if not stat.S_ISREG(os.lstat(path).st_mode):
+                        continue
+                    os.unlink(path)
+                    removed.append(path)
+                except (OSError, SafetyError):
+                    failed.append(path)
+            else:
+                unknown.append(path)
+        folder = os.path.basename(os.path.normpath(lib_dir))
+        if removed:
+            self._audit(
+                "adult_superseded_removed", name,
+                f"{folder}：清理被当前交付取代的旧文件 "
+                f"{len(removed)} 个（"
+                + "、".join(sorted(
+                    os.path.basename(p) for p in removed)) + "）")
+        if failed:
+            self._audit(
+                "adult_set_mismatch", name,
+                f"{folder}：交付集对账未通过，"
+                f"{len(failed)} 个旧文件未能移除（"
+                + "、".join(sorted(
+                    os.path.basename(p) for p in failed)) + "）")
+        if isinstance(entry, dict):
+            entry["delivered"] = sorted(
+                path for path in expected
+                if os.path.lexists(path))
+            if patrol:
+                seen = set(entry.get("unknown_seen") or [])
+                fresh = [p for p in unknown if p not in seen]
+                if fresh:
+                    self._audit(
+                        "adult_unknown_files", name,
+                        f"{folder}：发现非账本文件 "
+                        f"{len(fresh)} 个（不属于本插件交付，"
+                        f"未做处理："
+                        + "、".join(sorted(
+                            os.path.basename(p) for p in fresh))
+                        + "）")
+                entry["unknown_seen"] = sorted(
+                    os.path.normpath(p) for p in unknown)
+        return {"removed": removed, "unknown": unknown,
+                "mismatch": bool(failed)}
+
+    def _adult_verify_delivered_sets(self):
+        """Patrol backstop for the delivered-set invariant
+        (RT39): every concluded work's folder is re-checked
+        against its ledger delivered set on the organize cycle,
+        so drift left by any path — including one that somehow
+        skipped the landing reconcile — is repaired and audited
+        by the process itself. Works whose folder cannot be
+        located are left to the deletion bootstrap; foreign
+        files are reported, never removed."""
+        if not self._side_effects_allowed():
+            return 0
+        repaired = 0
+        done = self._state.get("adult_done") or {}
+        for name, entry in list(done.items()):
+            if not isinstance(entry, dict) \
+                    or not entry.get("meta"):
+                continue
+            if entry.get("organize_incomplete"):
+                continue
+            try:
+                lib_dir = self._adult_locate_lib_dir(
+                    name, entry.get("code"))
+                if not lib_dir:
+                    continue
+                result = self._adult_reconcile_delivered(
+                    name, lib_dir, patrol=True)
+            except Exception as exc:
+                logger.warning(
+                    f"浣熊 成人交付集巡检失败 {name}: "
+                    f"{type(exc).__name__}")
+                continue
+            if result and result.get("removed"):
+                repaired += 1
+        if repaired:
+            logger.info(f"浣熊 成人交付集巡检修复 {repaired} 部")
+        return repaired
+
+    def _adult_retire_obsolete(self, item):
+        """Close a pending adult sync-delete whose target is gone.
+
+        Both sides of the pair have vanished (the library copy was
+        removed by hand, or an earlier cleanup took it), so the
+        deletion this item was queued for has already happened by
+        other means. Retire the item — pending entry, ledger pair,
+        stale approvals — and audit the closure once, instead of
+        failing the identity gate and retrying it every cycle.
+        """
+        twin = item.get("twin")
+        logger.info(f"浣熊 关闭成人待删项（目标文件已不存在）: {twin}")
+        self._state["adult_pending"] = [
+            p for p in self._state.get("adult_pending", [])
+            if p.get("key") != item.get("key")]
+        self._state["adult_links"] = {
+            key: pair for key, pair in self._state.get("adult_links", {}).items()
+            if pair.get("dl") != twin and pair.get("lib") != twin}
+        self._purge_stale_approvals("adult", item.get("key"))
+        self._audit("adult_delete_obsolete", twin,
+                    "目标文件已不存在，删除目标已达成，待删项关闭")
+        self._adult_cleanup_dirs(twin)
+        return self._save_state()
+
+    def _adult_execute_delete(self, item, approved=False):
+        if not self._side_effects_allowed():
+            return False
+        ok, reason = self._adult_gates_pass(item)
+        if not ok:
+            if reason == "成人目标已不存在":
+                return self._adult_retire_obsolete(item)
+            logger.info(f"浣熊 取消成人联动删除（{reason}）: {item.get('twin')}")
+            self._audit("adult_delete_cancelled", item.get("twin"), reason)
+            return False
+        action_id = item.setdefault("id", uuid.uuid4().hex)
+        if not self._begin_action(action_id, item):
+            return False
+        twin = item.get("twin")
+        root = self._adult_download_root if twin == item.get("dl") else self._adult_library_root
+        try:
+            validate_path(twin, root, include_root=False)
+        except SafetyError as exc:
+            self._finish_action(action_id)
+            self._audit("adult_delete_cancelled", twin, str(exc))
+            return False
+        source = item.get("lib") if twin == item.get("dl") else item.get("dl")
+        try:
+            size = safe_remove_file(
+                twin, item.get("key"), [root], source_path=source)
+        except SafetyError as e:
+            logger.warning(f"浣熊 成人安全闸阻止删除 {twin}: {e}")
+            self._audit("adult_delete_cancelled", twin, str(e))
+            self._finish_action(action_id)
+            return False
+        self._state.setdefault("inflight_actions", {}).pop(action_id, None)
+        self._audit("adult_delete", twin, f"{item.get('evidence', '')}（{size} 字节）")
+        self._adult_cleanup_dirs(twin)
+        self._adult_sweep_orphan_sidecars(item.get("lib"), item.get("dl"))
+        self._state["adult_links"] = {key: pair for key, pair in self._state.get("adult_links", {}).items()
+                                     if pair.get("dl") != twin and pair.get("lib") != twin}
+        self._state["adult_pending"] = [p for p in self._state.get("adult_pending", [])
+                                        if p.get("key") != item.get("key")]
+        self._purge_stale_approvals("adult", item.get("key"))
+        entry_tail = self._adult_records_cleanup(item.get("dl"))
+        if not entry_tail:
+            entry_path = os.path.dirname(item.get("dl") or "")
+            queued = self._state.get("adult_tail_cleanup_pending", {})
+            if entry_path not in queued:
+                return False
+            self._save_state()
+            return True
+        return self._save_state()
+
+    def _adult_records_cleanup(self, dl_file):
+        """Persist adult entry cleanup before querying downloader-specific records."""
+        try:
+            root = os.path.abspath(os.path.expanduser(self._adult_download_root))
+            rel = os.path.relpath(os.path.abspath(dl_file), root)
+            entry = rel.split(os.sep)[0]
+            entry_path = os.path.join(root, entry)
+            validate_path(entry_path, root, include_root=False)
+            if os.path.isdir(entry_path):
+                for directory, dirs, files in os.walk(entry_path, followlinks=False):
+                    dirs[:] = [name for name in dirs
+                               if not os.path.islink(os.path.join(directory, name))]
+                    if files:
+                        return True
+            elif os.path.lexists(entry_path):
+                return True
+        except (OSError, SafetyError, ValueError) as exc:
+            logger.error(f"浣熊 成人记录清理路径无法确认，保留尾清任务: {type(exc).__name__}")
+            if 'entry_path' in locals():
+                self._state.setdefault("adult_tail_cleanup_pending", {})[entry_path] = {
+                    "entry": entry, "entry_path": entry_path, "queued": time.time(),
+                    "attempts": 0, "retry_at": 0}
+            return False
+        pending = self._state.setdefault("adult_tail_cleanup_pending", {})
+        pending[entry_path] = {"entry": entry, "entry_path": entry_path,
+                               "queued": time.time(), "attempts": 0}
+        if not self._save_state():
+            return False
+        try:
+            _qn, qb_inst, _tn, tr_inst = self._downloaders()
+        except Exception as exc:
+            logger.error(f"浣熊 获取成人下载器失败，成人尾清任务保留：{type(exc).__name__}")
+            return False
+        if qb_inst is None and tr_inst is None:
+            return False
+        if not self._save_state():
+            return False
+        hashes = self._adult_entry_hashes(entry_path)
+        if hashes is None:
+            return False
+        all_done = True
+        for thash in hashes:
+            tail = self._state.setdefault("tail_cleanup_pending", {})
+            tail[thash] = {"title": entry, "queued": time.time(), "source": "adult",
+                           "entry_path": entry_path}
+            if not self._remove_torrent_records(thash, entry):
+                all_done = False
+        if all_done:
+            pending.pop(entry_path, None)
+            self._save_state()
+            return True
+        pending[entry_path]["attempts"] += 1
+        pending[entry_path]["retry_at"] = time.time() + min(
+            300 * (2 ** min(pending[entry_path]["attempts"], 8)), 86400)
+        self._save_state()
+        return all_done
+
+    def _adult_entry_hashes(self, entry_path):
+        """Return hashes, or None when downloader identity/path discovery failed."""
+        hashes = []
+        try:
+            _qn, qb_inst, _tn, tr_inst = self._downloaders()
+            if qb_inst is None and tr_inst is None:
+                return None
+            for inst in (qb_inst, tr_inst):
+                if inst is None:
+                    continue
+                read_ok, torrents = self._query_torrents(inst)
+                if not read_ok:
+                    logger.warning("浣熊 成人记录清理查询失败，保留尾清待办")
+                    return None
+                for t in torrents:
+                    paths = set()
+                    for field in ("content_path", "save_path", "path", "download_dir"):
+                        value = self._tget(t, field)
+                        if value:
+                            paths.add(os.path.normcase(os.path.realpath(os.path.abspath(str(value)))))
+                    name = self._tget(t, "name")
+                    directory = self._tget(t, "download_dir")
+                    if directory and name:
+                        paths.add(os.path.normcase(os.path.realpath(os.path.abspath(
+                            os.path.join(str(directory), str(name))))))
+                    base = os.path.normcase(os.path.realpath(os.path.abspath(entry_path)))
+                    if any(path == base or is_within(path, base) for path in paths):
+                        thash = self._thash(t)
+                        if thash and thash not in hashes:
+                            hashes.append(thash)
+        except Exception as e:
+            logger.error(f"浣熊 成人种子查找异常: {e}", exc_info=True)
+            return None
+        return hashes
+
+    @_serialized_state
+    def _adult_execute_pendings(self):
+        self._run_due_pendings(
+            "adult_pending",
+            lambda item: dict(item, kind="adult"),
+            self._adult_execute_delete)
+
+    def _adult_lib_stems(self, lib_dir):
+        """Absolute stems (path without extension) of the entry's videos."""
+        stems = []
+        for root, _dirs, filenames in os.walk(lib_dir):
+            for filename in sorted(filenames):
+                if os.path.splitext(filename)[1].lower() in self._ADULT_VIDEO_EXTS:
+                    stems.append(os.path.splitext(os.path.join(root, filename))[0])
+        return sorted(stems)
+
+
+    def _adult_locate_lib_dir(self, name, code, identity=None):
+        """The library folder the entry actually occupies, or
+        None when it cannot be determined: the top folder its
+        pairings quote (exactly one — a split entry is not
+        located), else the name-shaped folder when one exists
+        on disk. Shared by the rename reconcile and the scrape
+        applies, which must agree on where an entry sits."""
+        from .metadata import MetadataError
+        lib_root = self._adult_library_root
+        if not lib_root:
+            return None
+        target_dir = os.path.join(
+            lib_root, adult_folder_name(name, code, identity))
+        links = self._state.get("adult_links", {})
+        tops = {}
+        for pair in links.values():
+            if not isinstance(pair, dict) \
+                    or pair.get("title") != name:
+                continue
+            lib = pair.get("lib") or ""
+            rel = os.path.relpath(lib, lib_root) if lib else ""
+            if rel and rel != "." \
+                    and not rel.startswith(".." + os.sep):
+                tops.setdefault(rel.split(os.sep)[0], []).append(lib)
+        current_dir = None
+        if len(tops) == 1:
+            current_dir = os.path.join(lib_root, next(iter(tops)))
+        elif not tops:
+            # No pairings quote this entry (a hand-built ledger,
+            # or pairings not rebuilt yet): the name-shaped
+            # folder is the only other place its files can sit.
+            name_dir = os.path.join(
+                lib_root, adult_folder_name(name, None))
+            if name_dir != target_dir and os.path.isdir(name_dir):
+                current_dir = name_dir
+        if current_dir is None or os.path.islink(current_dir) \
+                or not os.path.isdir(current_dir):
+            return None
+        try:
+            validate_path(current_dir, lib_root, include_root=False)
+        except (SafetyError, MetadataError, OSError):
+            return None
+        return current_dir
+
+    def _adult_current_lib_dir(self, name, code, expected_dir):
+        """Where a scrape apply writes an entry's resources:
+        the folder it actually occupies, else ``expected_dir``
+        (a fresh landing's planned folder). The rename to the
+        latest identity runs only after the resources land
+        there (RT16), so the apply and the rename must resolve
+        the same current folder — this is that one resolution."""
+        return self._adult_locate_lib_dir(name, code) or expected_dir
+
+    def _adult_rename_to_identity(self, name, code, expected_dir,
+                                  identity=None):
+        """Reconcile an organized entry's library folder and
+        video stems with the identity its latest scrape
+        conclusion established (feng 2026-12-04: 重新刮削以后
+        应该以最新名称为准）.
+
+        A fresh conclusion of the same kind names the folder
+        ``adult_folder_name(name, code, identity)`` and — for
+        coded titles — the video stems after the code (``code``
+        for a single video; episode form ``code S01E01`` … for
+        a multi-part work, RT36). A western conclusion's identity is
+        its scraped title (``identity``, RT22): it plays the
+        code's role for the folder and the stems alike. With
+        the plugin's stem-bound sidecars
+        (``<stem>.nfo``, ``<stem>-poster.jpg``, ``<stem>.jpg``,
+        ``<stem>-fanart.jpg``) and stem-following subtitles
+        (the organizer's matching rule) moving with each video.
+        This runs that same naming over an entry organized
+        under an older identity: a residue adoption, a fallback
+        upgraded to a formal record, a creator conclusion
+        landing on a bare entry. Same-identity re-scrapes
+        compute an empty plan and change nothing.
+
+        Library side only: a rename is a move within the same
+        library directory, so inodes (and with them the
+        inode-keyed pairings) survive untouched, and the
+        download side is never renamed. The pairings' library
+        paths — and any pending-delete / approval items that
+        quote them — are repointed in the same operation and
+        the state is saved at once, so a persisted ledger never
+        points at a vanished path. ANY collision (the target
+        folder, or any single target file, already present)
+        aborts the whole rename: nothing is overwritten, the
+        old name stays, an audit line says why, and the caller
+        writes into the folder the entry already occupies.
+        Returns the library directory the caller should use.
+        """
+        from .metadata import MetadataError
+        lib_root = self._adult_library_root
+        if not lib_root:
+            return expected_dir
+        target_dir = os.path.join(
+            lib_root, adult_folder_name(name, code, identity))
+        try:
+            validate_path(target_dir, lib_root, include_root=False)
+        except (SafetyError, MetadataError, OSError) as exc:
+            raise SafetyError("成人元数据目录无法安全校验") from exc
+        links = self._state.get("adult_links", {})
+        pairs = {key: pair for key, pair in links.items()
+                 if isinstance(pair, dict)
+                 and pair.get("title") == name}
+        current_dir = self._adult_locate_lib_dir(
+            name, code, identity)
+        if current_dir is None:
+            return expected_dir
+        videos = []
+        for root, _dirs, filenames in os.walk(current_dir):
+            for filename in filenames:
+                if os.path.splitext(filename)[1].lower() \
+                        in self._ADULT_VIDEO_EXTS:
+                    videos.append(os.path.join(root, filename))
+        videos.sort(key=lambda p: os.path.relpath(p, current_dir))
+        plan = []
+        base = code or identity
+        if base:
+            new_stems = {}
+            if len(videos) == 1:
+                new_stems[videos[0]] = str(base)
+            else:
+                # 多分片作品在结论落盘时一律剧集形（RT36）：
+                # 集号分类优先看配对登记的下载侧原名——卖家
+                # 的 _sp 特典标记在那里，库侧 -CD 序号早已把
+                # 它压平；配对缺失时回退库侧 stem 本身。
+                dl_by_lib = {}
+                for pair in pairs.values():
+                    if pair.get("lib") and pair.get("dl"):
+                        dl_by_lib[os.path.normpath(pair["lib"])] = \
+                            os.path.splitext(
+                                os.path.basename(pair["dl"]))[0]
+                part_names = [dl_by_lib.get(
+                    os.path.normpath(video),
+                    os.path.splitext(os.path.basename(video))[0])
+                    for video in videos]
+                for video, (season, episode) in zip(
+                        videos, episode_assignments(part_names)):
+                    new_stems[video] = episode_stem_name(
+                        base, season, episode)
+            renamed = {}
+            for video in videos:
+                old_stem_path = os.path.splitext(video)[0]
+                new_stem_path = os.path.join(
+                    os.path.dirname(video), new_stems[video])
+                if old_stem_path == new_stem_path:
+                    continue
+                renamed[video] = new_stem_path \
+                    + os.path.splitext(video)[1]
+                plan.append((video, renamed[video]))
+                for suffix in (".nfo", "-poster.jpg", ".jpg",
+                               "-fanart.jpg"):
+                    sidecar = old_stem_path + suffix
+                    if os.path.lexists(sidecar) \
+                            and not os.path.islink(sidecar):
+                        plan.append((sidecar, new_stem_path + suffix))
+            if renamed:
+                # Subtitles follow their video's stem — the
+                # organizer's matching rule, longest stem first.
+                match_order = sorted(
+                    renamed.items(),
+                    key=lambda kv: -len(os.path.splitext(kv[0])[0]))
+                for root, _dirs, filenames in os.walk(current_dir):
+                    for filename in filenames:
+                        ext = os.path.splitext(filename)[1]
+                        if ext.lower() not in self._ADULT_SUBTITLE_EXTS:
+                            continue
+                        stem = os.path.splitext(filename)[0]
+                        for old_video, new_video in match_order:
+                            old_stem = os.path.splitext(
+                                os.path.basename(old_video))[0]
+                            if stem == old_stem or (
+                                    stem.startswith(old_stem)
+                                    and stem[len(old_stem):
+                                             len(old_stem) + 1]
+                                    in (".", "_", "-", " ")):
+                                new_name = os.path.splitext(
+                                    os.path.basename(new_video))[0] \
+                                    + stem[len(old_stem):] + ext
+                                plan.append((
+                                    os.path.join(root, filename),
+                                    os.path.join(root, new_name)))
+                                break
+        folder_moves = os.path.abspath(current_dir) \
+            != os.path.abspath(target_dir)
+        if not plan and not folder_moves:
+            return current_dir
+        blocked = None
+        if folder_moves and os.path.lexists(target_dir):
+            blocked = f"目标目录 {os.path.basename(target_dir)} 已存在"
+        if blocked is None:
+            planned_targets = set()
+            for old, new in plan:
+                if new == old:
+                    continue
+                if os.path.lexists(new) or new in planned_targets:
+                    blocked = f"目标文件 {os.path.basename(new)} 已存在"
+                    break
+                planned_targets.add(new)
+        if blocked is not None:
+            self._audit("adult_rename_blocked", name,
+                        blocked + "，保留原名，结论照常落盘原目录")
+            return current_dir
+        # 落盘顺序（RT16）：同一 stem 的附属文件（同名 NFO、
+        # 海报、背景图、字幕）先改名，视频最后——视频在新 stem
+        # 下出现的那一刻，飞牛初读要用的同名文件必须已经就
+        # 位；文件夹改名仍是最后一步的整体 rename，文件夹内
+        # 其余文件随之一次到位。计划的目标名已在上面整单验
+        # 过撞名，组内排序不改变安全性。
+        plan.sort(key=lambda pair: os.path.splitext(pair[0])[1].lower()
+                  in self._ADULT_VIDEO_EXTS)
+        done_plan = []
+        moved = False
+        rename_error = None
+        try:
+            for old, new in plan:
+                os.rename(old, new)
+                done_plan.append((old, new))
+            if folder_moves:
+                os.rename(current_dir, target_dir)
+                moved = True
+        except OSError as exc:
+            rename_error = exc
+        effective_dir = target_dir if moved else current_dir
+        mapping = dict(done_plan)
+
+        def _repoint(path):
+            if not path:
+                return path
+            if path in mapping:
+                # The mapped name was computed inside the OLD
+                # folder; the folder rewrite below still has
+                # to move its directory component.
+                path = mapping[path]
+            if moved and (path == current_dir
+                          or path.startswith(current_dir + os.sep)):
+                path = target_dir + path[len(current_dir):]
+            return path
+
+        for pair in pairs.values():
+            pair["lib"] = _repoint(pair.get("lib"))
+        for store_key in ("adult_pending", "pending_approval"):
+            for item in self._state.get(store_key, []) or []:
+                if not isinstance(item, dict):
+                    continue
+                if store_key == "pending_approval" \
+                        and item.get("kind") != "adult":
+                    continue
+                for field in ("lib", "twin"):
+                    if item.get(field):
+                        item[field] = _repoint(item[field])
+        # The recorded delivered set (RT39) quotes library
+        # paths too: repoint it with the same mapping, so the
+        # set reconciliation keeps attributing the work's own
+        # files after an identity rename instead of reading
+        # its history as foreign files.
+        done_entry = (self._state.get("adult_done") or {}).get(name)
+        if isinstance(done_entry, dict):
+            for field in ("delivered", "unknown_seen"):
+                if done_entry.get(field):
+                    done_entry[field] = [
+                        _repoint(path) for path in done_entry[field]]
+        if done_plan or moved:
+            self._save_state()
+        if rename_error is not None:
+            logger.error(
+                f"浣熊 成人改名中途失败 {name}: {rename_error}")
+            self._audit(
+                "adult_rename_failed", name,
+                f"改名中途失败（{type(rename_error).__name__}），"
+                f"已完成的改名已同步账本，条目现位于 "
+                f"{os.path.basename(effective_dir)}")
+        elif done_plan or moved:
+            self._audit(
+                "adult_renamed", name,
+                f"以最新名称为准：{os.path.basename(current_dir)} → "
+                f"{os.path.basename(effective_dir)}"
+                f"（文件改名 {len(done_plan)} 个）")
+        return effective_dir
