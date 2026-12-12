@@ -61,7 +61,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊成人刮削"
     plugin_desc = "成人内容自动刮削入库，支持飞牛、Emby"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.1.0"
+    plugin_version = "0.1.1"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoonadult_"

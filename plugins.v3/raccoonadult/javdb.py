@@ -195,8 +195,8 @@ class JavDBClient:
     def _public_params(self) -> Dict[str, str]:
         return {
             "app_channel": "official",
-            "app_version": "1.9.28",
-            "app_version_number": "10928",
+            "app_version": "1.9.44",
+            "app_version_number": "10944",
             "platform": "android",
             "system_version": "13",
             "device_model": "Pixel 6",

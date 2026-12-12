@@ -1,15 +1,1 @@
-{
-  "RaccoonAdult": {
-    "name": "浣熊成人刮削",
-    "description": "成人内容自动刮削入库，支持飞牛、Emby",
-    "labels": "媒体库,整理,刮削,成人",
-    "version": "0.1.0",
-    "author": "feng & Muse",
-    "level": 1,
-    "system_version": ">=3.2.9,<4",
-    "history": {
-      "v0.1.0": "正式版本 0.1.0：浣熊成人刮削首个正式发布——去黑带改坡度规则（R8：影子坡才裁、平设计带不裁），SSIS-500、EBWH-085、ABP-968 左裁过裁归零；其余与 0.9.120 一致。"
-    },
-    "icon": "raccoonadult.png"
-  }
-}
+{"RaccoonAdult":{"author":"feng & Muse","description":"成人内容自动刮削入库，支持飞牛、Emby","history":{"v0.1.0":"正式版本 0.1.0：浣熊成人刮削首个正式发布——去黑带改坡度规则（R8：影子坡才裁、平设计带不裁），SSIS-500、EBWH-085、ABP-968 左裁过裁归零；其余与 0.9.120 一致。","v0.1.1":"修复 JavDB 刮削：JavDB 官方 App 接口要求新版，App 版本号升至 1.9.44（2026-12-10 发布），解决 UpgradeRequired 导致日系/业余/FC2 无法刮削的问题。"},"icon":"raccoonadult.png","labels":"媒体库,整理,刮削,成人","level":1,"name":"浣熊成人刮削","system_version":">=3.2.9,<4","version":"0.1.1"}}
