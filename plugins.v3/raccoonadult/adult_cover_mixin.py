@@ -625,7 +625,9 @@ class AdultCoverMixin:
         gates and priority. Jacket candidates (DMM pl, AVE, JavDB) try
         RT63's boxed DVD/BD proportion window first: spine confirmation,
         fixed 0.524 origin, 2px inset, v3 black-edge trim. A proportion
-        hit ships as "prop", without face positioning or crop re-checks.
+        hit ships as "prop" once any detected face lands inside
+        its window (a faceless window on a face-bearing source
+        is a false jacket claim and falls to classification).
         Its full source remains the backdrop. An out-of-family box or
         unconfirmed spine runs the complete old crop/re-check chain on
         the original bytes and face results, preserving that fallback.
@@ -739,6 +741,25 @@ class AdultCoverMixin:
                     f"ratio={detail.get('ratio')} "
                     f"confirmation={detail.get('confirmation')} "
                     f"trim={detail.get('trim')}")
+                if poster_try is not None and faces:
+                    # A proportion hit is only a jacket claim: the
+                    # spine gradient can false-confirm on a landscape
+                    # still (092415_159, 2026-12-16: 884x505 promo
+                    # still, ratio on the bluray edge, sofa/text
+                    # gradient at the predicted spine, crop shipped
+                    # faceless). When the source shows faces, at
+                    # least one must land inside the crop window;
+                    # otherwise the claim fails and the legacy
+                    # classification decides (still/wide covers then
+                    # ship whole via horizontal reuse). Faceless
+                    # sources keep the proportion crop untouched.
+                    win = detail.get("window") or (0, 0)
+                    if not any(win[0] <= f[0] + f[2] / 2 <= win[1]
+                               for f in faces):
+                        detail = dict(detail, reason="face_reject")
+                        poster_try = None
+                        self._note_route("prop:" + tag, "face_reject",
+                                         crop_bytes, **detail)
                 if poster_try is not None:
                     kind = "prop"
                 else:

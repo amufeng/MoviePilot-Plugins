@@ -18,7 +18,7 @@ https://github.com/amufeng/MoviePilot-Plugins
 
 | 图标 | 插件 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| <img src="icons/raccoonadult.png" width="48" alt="浣熊成人刮削"> | [浣熊成人刮削](plugins.v3/raccoonadult/README.md) | v0.1.5 | 成人内容自动刮削入库，支持飞牛、Emby |
+| <img src="icons/raccoonadult.png" width="48" alt="浣熊成人刮削"> | [浣熊成人刮削](plugins.v3/raccoonadult/README.md) | v0.1.6 | 成人内容自动刮削入库，支持飞牛、Emby |
 
 ## 仓库结构
 
