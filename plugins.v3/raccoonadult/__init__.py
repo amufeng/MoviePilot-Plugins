@@ -61,7 +61,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊成人刮削"
     plugin_desc = "成人内容自动刮削入库，支持飞牛、Emby"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.1.4"
+    plugin_version = "0.1.5"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoonadult_"
@@ -71,6 +71,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     # ---------------- 配置 ----------------
     _enabled = False
     _auto_delete = False
+    _auto_poster_retry_mode = "major"
     _notify_enabled = True
     _delete_delay_minutes = 60
     _adult_download_root = ""
@@ -351,6 +352,10 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                     pass
             self._enabled = bool(config.get("enabled"))
             self._auto_delete = bool(config.get("auto_delete", False))
+            _retry_mode = config.get("auto_poster_retry_mode")
+            if _retry_mode not in ("off", "major", "minor"):
+                _retry_mode = "major"
+            self._auto_poster_retry_mode = _retry_mode
             self._notify_enabled = bool(config.get("notify", True))
             try:
                 self._delete_delay_minutes = min(1440, max(1, int(config.get("delete_delay_minutes", 60))))

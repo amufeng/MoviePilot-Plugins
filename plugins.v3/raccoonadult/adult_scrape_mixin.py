@@ -39,6 +39,22 @@ from .metadata import MetadataError, parse_ave_detail
 from .safety import SafetyError, validate_path, verify_written_file
 
 
+# Poster sources that mean a direct official image landed:
+# ready-made portraits, jacket crops, official covers. Anything
+# else (frame grab, horizontal reuse, preview rescue, centre
+# crop, actor image, missing) is a fallback the poster retry
+# may improve after an upgrade.
+_DIRECT_POSTER_SOURCES = frozenset({
+    "dmm", "mgs", "prop", "ave", "ave-redo", "javrate", "asis",
+    "myfans", "wrap", "wrap-redo", "panel", "panel-redo",
+    "face", "face-wide", "face-wide-redo", "face-redo",
+})
+
+
+def _poster_is_direct(source):
+    return source in _DIRECT_POSTER_SOURCES
+
+
 class AdultScrapeMixin:
     def _adult_scrape_configured(self):
         """Whether JavDB scraping is configured: at least one
@@ -256,7 +272,12 @@ class AdultScrapeMixin:
                                  device_uuid=device_uuid,
                                  log=lambda message: logger.warning(message),
                                  manual_token=manual_token,
-                                 on_token_obtained=self._adult_on_javdb_token)
+                                 on_token_obtained=self._adult_on_javdb_token,
+                                 device_credentials=(
+                                     self._state.get(
+                                         "adult_javdb_device") or {}),
+                                 on_device_obtained=(
+                                     self._adult_on_javdb_device))
             hosts = self._state.get("adult_api_hosts") or {}
             cached = hosts.get(user)
             if cached is None and user == str(
@@ -297,6 +318,16 @@ class AdultScrapeMixin:
             self._adult_javdb_token = new
         except Exception as exc:
             logger.warning(f"浣熊 保存 JavDB 令牌失败: {exc}")
+
+    def _adult_on_javdb_device(self, device_id, device_secret):
+        """Persist the registered JavDB device credentials in
+        plugin state (local only) so restarts reuse the same
+        device instead of registering a new one each time."""
+        with _state_guard(self):
+            self._state["adult_javdb_device"] = {
+                "device_id": device_id,
+                "device_secret": device_secret}
+        self._save_state()
 
     def _adult_direct_client(self):
         """The direct-login client for the current rotation pick,
@@ -2219,6 +2250,92 @@ class AdultScrapeMixin:
                 "刮削暂停，冷却结束自动恢复。")
 
     @_pass_serialized("_adult_pass_lock")
+    def _poster_retry_key(self):
+        """The version stamp poster retries key on, or None
+        when the user turned them off. Updates ship often
+        (feng 2026-12-15), so the default trigger is a major
+        release -- the second version digit (feng
+        2026-12-15); "minor" retries on third-digit published
+        releases. Fourth-digit local iterations never trigger.
+        A title stamped with the current key (or a longer stamp
+        under it) is not retried until the key moves."""
+        mode = getattr(self, "_auto_poster_retry_mode", "major")
+        if mode == "off":
+            return None
+        parts = str(self.plugin_version).split(".")
+        if mode == "minor":
+            return ".".join(parts[:3])
+        return ".".join(parts[:2])
+
+    def _adult_retry_poster(self, name):
+        """One poster-retry job: fresh conclusion first, old
+        art kept until the new landing succeeds.
+
+        The routed conclusion is fetched BEFORE anything on
+        disk moves: a definite miss stamps the tried version
+        and leaves the entry exactly as it was (the fallback
+        poster stays). On a hit the current sidecar images are
+        renamed aside, the conclusion lands through the normal
+        apply path (which would otherwise skip existing poster
+        files), and the backups are dropped; any failure
+        restores them, so a retry can never leave a title
+        posterless or with a half-written record."""
+        entry = self._state.get("adult_done", {}).get(name) or {}
+        code = entry.get("code")
+        meta = self._adult_scrape_routed(name, code)
+        if meta is None:
+            with _state_guard(self):
+                entry["poster_retry_version"] = (
+                    self._poster_retry_key())
+            self._audit("adult_poster_retry_miss", name,
+                        f"番号 {code} 本版重刮仍无结论，保留原海报")
+            return "skip"
+        lib_dir = self._adult_current_lib_dir(
+            name, code, os.path.join(self._adult_library_root, code))
+        stems = self._adult_effective_stems(lib_dir, None)
+        backups = []
+        try:
+            validate_path(lib_dir, self._adult_library_root,
+                          include_root=False)
+            names = ["poster.jpg", "folder.jpg", "backdrop.jpg"]
+            for stem in stems:
+                base = os.path.basename(stem)
+                names += [base + "-poster.jpg", base + ".jpg",
+                          base + "-fanart.jpg"]
+            for fname in dict.fromkeys(names):
+                src = os.path.join(lib_dir, fname)
+                if os.path.lexists(src):
+                    dst = src + ".retry-bak"
+                    os.replace(src, dst)
+                    backups.append((src, dst))
+            result = self._adult_apply_scrape(
+                name, prefetched=("meta", meta))
+        except Exception:
+            for src, dst in backups:
+                try:
+                    if os.path.lexists(src):
+                        os.unlink(src)
+                    os.replace(dst, src)
+                except OSError:
+                    logger.warning(
+                        f"浣熊 海报重刮恢复旧图失败 {name}: {src}")
+            raise
+        for _src, dst in backups:
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+        with _state_guard(self):
+            entry["poster_retry_version"] = (
+                self._poster_retry_key())
+        new_source = ((entry.get("meta") or {})
+                      .get("poster_source"))
+        self._audit("adult_poster_retry", name,
+                    f"番号 {code} 海报来源更新为 {new_source}")
+        logger.info(
+            f"浣熊 海报重刮 {code}: 来源 {new_source}")
+        return result
+
     def _adult_scrape_pass(self, limit=3):
         if self._adult_scrape_busy or not self._adult_ready or not self._side_effects_allowed():
             return
@@ -2277,8 +2394,34 @@ class AdultScrapeMixin:
                           or not (entry.get("meta") or {}).get("title_zh"))
                      and entry.get("plot_retry")
                      and now >= float((entry.get("plot_retry") or {}).get("retry_at", 0) or 0)]
+            if self._poster_retry_key() is not None:
+                # Poster retry (feng 2026-12-15): after a version
+                # upgrade, titles whose poster came from a
+                # fallback (frame / horizontal reuse / preview
+                # rescue / actor image) get one fresh scrape per
+                # version, so pipeline improvements reach the
+                # existing library without the user hunting
+                # titles down. The tried-version stamp on the
+                # entry keeps a title whose source still has no
+                # direct poster from retrying every tick.
+                jobs += [(name, "poster") for name, entry
+                         in done.items()
+                         if entry.get("code") and entry.get("meta")
+                         and not _poster_is_direct(
+                             (entry.get("meta") or {})
+                             .get("poster_source"))
+                         and not str(entry.get(
+                             "poster_retry_version") or "")
+                         .startswith(
+                             self._poster_retry_key() + ".")
+                         and entry.get("poster_retry_version")
+                         != self._poster_retry_key()
+                         and now >= float(
+                             failed.get(name, {})
+                             .get("retry_at", 0) or 0)]
             processed = 0
-            for name, is_plot_retry in jobs[:max(1, min(int(limit), 20))]:
+            for name, job_kind in jobs[:max(1, min(int(limit), 20))]:
+                is_plot_retry = job_kind is True
                 if not self._task_current():
                     break
                 if is_plot_retry:
@@ -2330,7 +2473,10 @@ class AdultScrapeMixin:
                     # it (peek alone never moves the cursor).
                     self._adult_current_user = user
                 try:
-                    result = self._adult_apply_scrape(name)
+                    if job_kind == "poster":
+                        result = self._adult_retry_poster(name)
+                    else:
+                        result = self._adult_apply_scrape(name)
                     # _adult_apply_scrape returns ok/fallback/skip/
                     # blocked — the "missing" outcome checked here
                     # before never occurs (review 主-12).
