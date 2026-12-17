@@ -30,6 +30,7 @@ unreferenced staging files; these are not guessed at or automatically removed.
 """
 
 import ipaddress
+import math
 import re
 import socket
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -740,6 +741,35 @@ def parse_ave_detail(html_text):
     if plot:
         meta["plot"] = plot
     return meta
+
+
+PROPORTION_DVD_RATIO = (1.45, 1.52)
+PROPORTION_BLURAY_RATIO = (1.75, 1.85)
+PROPORTION_SPINE_CONFIDENCE_MIN = 0.4
+
+
+def proportion_family(ratio):
+    try:
+        value = float(ratio)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    if PROPORTION_DVD_RATIO[0] <= value <= PROPORTION_DVD_RATIO[1]:
+        return "dvd"
+    if PROPORTION_BLURAY_RATIO[0] <= value <= PROPORTION_BLURAY_RATIO[1]:
+        return "bluray"
+    return None
+
+
+def proportion_spine_confirmed(ratio, confidence):
+    if proportion_family(ratio) is None:
+        return False
+    try:
+        value = float(confidence)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(value) and value >= PROPORTION_SPINE_CONFIDENCE_MIN
 
 
 def _decode_size(data):
@@ -1559,6 +1589,7 @@ def build_poster_detail(data, code=None, faces=None):
             checked = _veto_checked(poster, kind, window, detail)
             if checked is not None:
                 return poster, kind, detail
+            first_veto = detail.get("veto")
             # Gate 3 vetoed the windowed poster: the last branch
             # is the fixed right-anchored window (the anchor the
             # veto corpus never fired on), itself veto-checked.
@@ -1572,7 +1603,9 @@ def build_poster_detail(data, code=None, faces=None):
                     checked = _veto_checked(
                         poster, "panel", (left, width), detail)
                     if checked is not None:
+                        detail["first_veto"] = first_veto
                         return poster, "panel-veto", detail
+            detail["first_veto"] = first_veto
             return data, "original", detail
     except Exception:
         return data, "original", detail

@@ -16,10 +16,9 @@ from typing import List, Optional
 # README 里的同名小节是同一份文本的另一处落点——两处共用这一个
 # 常量，不许各写一遍、日后也不许改一处漏一处。
 JAVDB_ACCOUNT_NOTE = (
-    "① 日系片填 JavDB 账号和密码就行。"
-    "登录验证码由验证码服务自动解出，不用另外装东西，也不用填令牌。"
-    "令牌栏显示当前在用的令牌。"
-    "自己贴进去的会显示，插件登录拿到的也会自动写进来。"
+    "① 日系片可填 JavDB 账号和密码自动登录，也可只填手动令牌并留空账号密码。"
+    "登录验证码由验证码服务自动解出，不用另外装东西。"
+    "令牌栏显示当前在用的令牌；插件登录拿到的新令牌也会自动写回。"
     "建议为插件单独注册专用账号，不要使用日常账号。\n"
     "② JavDB 会对异常查询限流或临时封号。"
     "2026 年 11 月 29 日曾真实封停约一天。"
@@ -328,7 +327,7 @@ class UIMixin:
                     type_="text")], md=6),
             col([tf("adult_javdb_token", "JavDB 令牌",
                     type_="text",
-                    placeholder="当前在用的令牌：自己贴进去的会显示，插件用账号密码登录拿到的也会自动写进来；留空则用账号密码自动登录")], md=6),
+                    placeholder="当前在用的令牌可单独填写并留空账号密码；留空令牌时，才用账号密码自动登录")], md=6),
             col([tf("adult_domestic_prefixes", "国产前缀补充（逗号分隔，可选）",
                     placeholder="内置 MD、MDX、MDS、MK；新国产厂牌的前缀写这里")], md=6),
             col([tf("adult_amateur_prefixes", "素人前缀补充（逗号分隔，可选）",
@@ -496,11 +495,41 @@ class UIMixin:
         dl_root = getattr(self, "_adult_download_root", "") or ""
         for name in st.get("adult_failed", {}):
             if self._dir_has_files(os.path.join(dl_root, name)):
-                reason = st["adult_failed"][name]
-                if isinstance(reason, dict):
-                    reason = reason.get("reason", "")
-                waiting.append(("red", "没整理成", f"{name} · {reason}", "待重试"))
+                failure = st["adult_failed"][name]
+                if isinstance(failure, dict):
+                    reason = failure.get("reason", "")
+                    retry_at = float(failure.get("retry_at", 0) or 0)
+                else:
+                    reason, retry_at = failure, 0
+                next_try = ("待重试" if not retry_at else
+                            "下次 " + self._feed_when(retry_at, now_ts))
+                waiting.append(("red", "没整理成",
+                                f"{name} · {reason}", next_try))
                 break
+        scrape_failed = st.get("adult_scrape_failed") or {}
+        if scrape_failed:
+            name, failure = min(
+                scrape_failed.items(),
+                key=lambda item: float(
+                    (item[1].get("retry_at", 0) if isinstance(
+                        item[1], dict) else 0) or 0))
+            failure = failure if isinstance(failure, dict) else {}
+            retry_at = float(failure.get("retry_at", 0) or 0)
+            next_try = ("待重试" if not retry_at else
+                        "下次 " + self._feed_when(retry_at, now_ts))
+            waiting.append(("orange", "刮削重试",
+                            f"{name} · {failure.get('reason', '暂时失败')}",
+                            next_try))
+        conflicts = st.get("adult_code_conflicts") or {}
+        if conflicts:
+            waiting.append(("red", "番号冲突",
+                            f"{len(conflicts)} 项已暂停自动处理",
+                            "待核对文件名"))
+        waiting_config = st.get("adult_waiting_config") or {}
+        if waiting_config:
+            waiting.append(("orange", "等配置",
+                            f"{len(waiting_config)} 部日系片在等 JavDB 配置",
+                            "配好后自动继续"))
         tail = st.get("tail_cleanup_pending", [])
         if tail:
             waiting.append(("brown", "尾巴清理",
@@ -516,6 +545,9 @@ class UIMixin:
 
         n_pending = len(st.get("pending_approval", []))
         n_waiting = len(st.get("adult_pending", []))
+        n_code_conflicts = len(st.get("adult_code_conflicts") or {})
+        n_scrape_failed = len(st.get("adult_scrape_failed") or {})
+        n_waiting_config = len(st.get("adult_waiting_config") or {})
         # 统计口径（feng 2026-11-29 定）：成人一律以本地实际为准
         # ——账本里登记过不算数，库里实存的条目才算。
         now_ts = time.time()
@@ -550,10 +582,47 @@ class UIMixin:
             hero_note = ("有目录路径校验没通过，相关功能已暂停；"
                          "去「设定 - 目录」核对所选目录是否还存在、"
                          "路径是否正确，再回设置页重新选一次")
+        elif n_code_conflicts:
+            hero_tone, hero_title = "warn", f"有 {n_code_conflicts} 项番号冲突，已暂停自动处理"
         elif n_pending:
             hero_tone, hero_title = "warn", f"有 {n_pending} 项等你批准"
         elif n_failed:
+            # 没整理成是事实，副标题简要说明原因（feng
+            # 2026-12-17）：等配置的报数量与去向，其他原因
+            # 按记录里的 reason 归组报最常见的一条。
             hero_tone, hero_title = "warn", f"有 {n_failed} 部没整理成"
+            waiting_names = set(st.get("adult_waiting_config") or {})
+            reasons = {}
+            n_waiting_failed = 0
+            for fname, failure in (st.get("adult_failed")
+                                   or {}).items():
+                if fname in waiting_names:
+                    n_waiting_failed += 1
+                    continue
+                reason = (failure.get("reason", "")
+                          if isinstance(failure, dict) else "")
+                if reason:
+                    reasons[reason] = reasons.get(reason, 0) + 1
+            note_parts = []
+            if n_waiting_failed:
+                note_parts.append(
+                    f"{n_waiting_failed} 部在等 JavDB 配置，"
+                    "配好后自动继续入库")
+            if reasons:
+                top_reason, top_count = max(
+                    reasons.items(), key=lambda item: item[1])
+                note_parts.append(
+                    f"{top_count} 部：{top_reason}"
+                    if top_count > 1 else top_reason)
+            hero_note = "；".join(note_parts)
+        elif scrape_missing and n_waiting_config:
+            hero_tone = "warn"
+            hero_title = (f"有 {n_waiting_config} 部日系片"
+                          "在等 JavDB 配置")
+            hero_note = ("去设置页填 JavDB 账号和密码，或者只填"
+                         "手动令牌；配好后这些片子会自动继续入库")
+        elif n_scrape_failed:
+            hero_tone, hero_title = "warn", f"有 {n_scrape_failed} 项刮削待重试"
         elif scrape_missing:
             hero_tone, hero_title = "warn", "成人刮削还没配置"
         else:

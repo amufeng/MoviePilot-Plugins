@@ -61,7 +61,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊成人刮削"
     plugin_desc = "成人内容自动刮削入库，支持飞牛、Emby"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.1.6"
+    plugin_version = "0.1.7"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoonadult_"
@@ -376,12 +376,11 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             # JavDB 主线不受任何影响。
             self._adult_tpdb_token = str(
                 config.get("adult_tpdb_token") or "").strip()
-            # JavDB token（2026-12-12 起，JavDB 登录改验证码后
-            # 自动登录曾断，2026-12-13 起恢复走验证码服务自动
-            # 登录）。这栏放的是当前在用的 token：人贴进去的
-            # 就显示贴进去的，插件用账号密码登录拿到的也会自
-            # 动写进来（见 _adult_on_javdb_token）；填了就直
-            # 接用它调数据接口、跳过登录，留空则走自动登录。
+            # JavDB token：用户可单独填写并留空账号密码；有账号时
+            # 仍优先沿用已有账号轮巡。插件通过账号密码登录拿到的
+            # token 也会自动写回（见 _adult_on_javdb_token）。
+            # token 失效时客户端清除它；没有密码可用则按失败退避，
+            # 不把鉴权失败误当成明确未收录。
             # token 被接口拒掉（过期）时插件会丢掉它、重新登
             # 录拿新的写进来，不会一直显示一个死的 token。
             self._adult_javdb_token = str(
@@ -465,7 +464,9 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 ("legacy_pending_review", []),
                 ("audit", []), ("last_approval_notify", 0),
                 ("tail_cleanup_pending", {}), ("records_kept_audit_at", {}),
-                ("adult_done", {}), ("adult_failed", {}), ("adult_links", {}), ("adult_pending", []),
+                ("adult_done", {}), ("adult_failed", {}), ("adult_links", {}),
+                ("adult_code_conflicts", {}), ("adult_pending", []),
+                ("adult_waiting_config", {}),
                 ("adult_rejected", {}), ("adult_tail_cleanup_pending", {}),
                 ("adult_recent", []), ("adult_last_organize", 0),
                 ("adult_last_detect", 0), ("adult_scrape_failed", {}), ("adult_last_scrape", 0),
@@ -714,6 +715,10 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         if getattr(self, "_adult_enabled", False) \
                 and not getattr(self, "_adult_ready", False):
             problems.append("成人整理未就绪")
+        conflict_count = len(state.get("adult_code_conflicts", {}))
+        if conflict_count:
+            problems.append(
+                f"发现 {conflict_count} 条目录/视频番号冲突，已阻断自动处理")
         return {"success": True, "data": {
             "version": self.plugin_version,
             "enabled": bool(getattr(self, "_enabled", False)),
@@ -724,6 +729,8 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             "counts": {
                 "adult_links": len(state.get("adult_links", {})),
                 "adult_done": len(state.get("adult_done", {})),
+                "adult_code_conflicts": len(
+                    state.get("adult_code_conflicts", {})),
             },
             "healthy": not problems,
             "problems": problems,

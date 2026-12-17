@@ -15,14 +15,14 @@ from .adult import (ADULT_VIDEO_EXTS, atomic_write_bytes,
                     frame_candidate_timestamps)
 from .common import logger
 from .facedetect import detect_faces
-from .javdb import JavDBProtocolError
 from .javrate import cover_url_candidates
 from .metadata import (CoverFetchError, ave_bigcover_urls,
                        build_poster_detail,
                        dmm_cid_candidates, dmm_image_url,
                        jacket_acceptable, jacket_layout,
                        mgstage_poster_urls, portrait_acceptable,
-                       poster_spine_veto, safe_fetch_cover)
+                       poster_spine_veto, proportion_family,
+                       proportion_spine_confirmed, safe_fetch_cover)
 from .safety import SafetyError, validate_path, verify_written_file
 
 
@@ -153,13 +153,13 @@ class AdultCoverMixin:
         try:
             return self._fetch_cover(url, proxies=self._jdb_proxies())
         except CoverFetchError as exc:
-            # RT27 diagnostics: the re-raise as JavDBProtocolError
-            # used to swallow the actual reason (DNS validation,
-            # HTTP status, content type) — log it before wrapping.
+            # Cover transport failures are not failures of the JavDB
+            # metadata account and must not feed its circuit breaker.
             logger.warning(
                 f"浣熊 封面下载失败诊断: {exc} "
                 f"status={getattr(exc, 'status', None)}")
-            raise JavDBProtocolError() from exc
+            raise CoverFetchError(
+                str(exc), status=getattr(exc, "status", None)) from exc
 
     def _dmm_proxies(self):
         # DMM 的图床从插件容器直连不通、走 MoviePilot 全局代理可达
@@ -239,13 +239,11 @@ class AdultCoverMixin:
                 bw, bh = right - bx, bottom - by
                 ratio = bw / bh
                 detail["ratio"] = ratio
-                if 1.45 <= ratio <= 1.52:
-                    detail["family"] = "dvd"
-                elif 1.75 <= ratio <= 1.85:
-                    detail["family"] = "bluray"
-                else:
+                family = proportion_family(ratio)
+                if family is None:
                     detail["reason"] = "ratio_reject"
                     return None, detail
+                detail["family"] = family
 
                 gray = np.asarray(rgb.crop(box).convert("L"), dtype=np.float32)
                 gradient = np.abs(np.diff(gray, axis=1)).mean(axis=0)
@@ -261,7 +259,7 @@ class AdultCoverMixin:
                 confidence = (float(nearby.max()) / global_max
                               if global_max > 0 and nearby.size else 0.0)
                 detail["confirmation"] = confidence
-                if confidence < 0.4:
+                if not proportion_spine_confirmed(ratio, confidence):
                     detail["reason"] = "spine_reject"
                     return None, detail
 
@@ -562,6 +560,12 @@ class AdultCoverMixin:
                     pass
         return thumbs
 
+    @staticmethod
+    def _adult_crop_face_state(data):
+        """Return True/False for a usable face result, None when unavailable."""
+        faces = detect_faces(data)
+        return None if faces is None else bool(faces)
+
     def _adult_preview_poster(self, previews, code):
         """A poster built from the first preview still that shows
         a detectable face, or None.
@@ -603,14 +607,14 @@ class AdultCoverMixin:
                 # (feng 2026-12-04) — the next still gets its
                 # turn, and when no still works the caller falls
                 # to a frame of the entry's own video.
-                poster_faces = detect_faces(poster)
-                if poster_faces is not None and not poster_faces:
+                if self._adult_crop_face_state(poster) is False:
                     continue
             return poster, kind + "-preview", detail
         return None
 
-    def _adult_place_cover_images(self, stems, cover_url, code=None,
-                                  previews=None, name=None):
+    def _adult_place_cover_images(self, stems, cover_url=None, code=None,
+                                  previews=None, name=None,
+                                  existing_source=None):
         """Place the two cover images for each video stem.
 
         <stem>-poster.jpg is the portrait poster Feiniu reads;
@@ -656,15 +660,12 @@ class AdultCoverMixin:
         western line sharing this pipeline keeps its existing
         behaviour.
 
-        The JavDB cover arrives as its URL, not its bytes, and is
-        downloaded lazily at the first branch that actually needs
-        it （审计 发现11）: beside a ready-made DMM portrait it is
-        the backdrop, and when no higher source has the title it is
-        the crop source and backdrop. On the DMM-pl and AVE branches
-        the bytes are never used at all — callers used to download
-        them up front and throw them away. A lazy download failure
-        raises exactly as the old up-front download did, before any
-        file is written.
+        The JavDB cover is optional and downloaded lazily. It is used
+        as backdrop beside an official portrait, or as the final crop
+        candidate; DMM/MGStage can still provide a poster without it.
+        A backdrop fetch failure degrades only that image. Existing
+        poster files are preserved as a set, and their recorded source
+        is kept unless a new poster is actually written.
         """
         self._cover_chain = []
         self._last_cover_detail = None
@@ -691,11 +692,14 @@ class AdultCoverMixin:
                 if poster_bytes is not None:
                     source = "mgs"
         if poster_bytes is not None:
-            # A ready-made official portrait won (DMM ps or
-            # MGStage): the JavDB cover is the backdrop, exactly
-            # as the pre-RT18 pipeline had it.
-            backdrop_bytes = cover_bytes = \
-                self._adult_fetch_cover(cover_url)
+            if cover_url:
+                try:
+                    backdrop_bytes = cover_bytes = \
+                        self._adult_fetch_cover(cover_url)
+                except CoverFetchError as exc:
+                    self._note_route(
+                        "javdb_backdrop", "error", error=str(exc)[:120])
+                    backdrop_bytes = cover_bytes = None
         else:
             # Crop candidates in pipeline order, materialized
             # lazily (RT18 gate 2): a candidate whose jacket
@@ -727,7 +731,14 @@ class AdultCoverMixin:
                         self._route_label = None
                     if ave is not None:
                         yield "ave", ave
-                yield "javdb_cover", self._adult_fetch_cover(cover_url)
+                if cover_url:
+                    try:
+                        cover = self._adult_fetch_cover(cover_url)
+                    except CoverFetchError as exc:
+                        self._note_route(
+                            "javdb_cover", "error", error=str(exc)[:120])
+                    else:
+                        yield "javdb_cover", cover
 
             winner = None
             for tag, crop_bytes in _candidates():
@@ -773,9 +784,26 @@ class AdultCoverMixin:
                 if kind != "nocrop":
                     break
                 self._note_route("crop:" + tag, "nocrop")
+            if winner is None:
+                preview = self._adult_preview_poster(
+                    previews, code) if previews else None
+                if preview is not None:
+                    poster_bytes, source, build_detail = preview
+                    backdrop_bytes = poster_bytes
+                    winner = ("preview", poster_bytes, poster_bytes,
+                              source, build_detail, None)
+                else:
+                    frame = self._adult_frame_image_bytes(name, stems)
+                    if frame is not None:
+                        winner = ("frame", frame, frame, "frame",
+                                  {"source_size": None, "window": None},
+                                  None)
+                    else:
+                        winner = ("none", None, None, "missing", {}, None)
             tag, crop_bytes, poster_bytes, source, build_detail, \
                 faces = winner
-            backdrop_bytes = crop_bytes
+            if tag != "none":
+                backdrop_bytes = crop_bytes
             if tag == "javdb_cover":
                 cover_bytes = crop_bytes
             if source == "nocrop":
@@ -808,12 +836,13 @@ class AdultCoverMixin:
                 self._note_route("reuse_horizontal", "ok",
                                  crop_bytes)
             else:
-                if faces and source in ("face", "face-wide", "wrap"):
+                if faces and source in ("face", "face-wide", "wrap",
+                                        "panel", "panel-veto",
+                                        "center"):
                     # yamdc's check: the finished poster must still
                     # contain a face; if detection finds none there, the
                     # window was wrong — rebuild with the fixed crop.
-                    poster_faces = detect_faces(poster_bytes)
-                    if poster_faces is not None and not poster_faces:
+                    if self._adult_crop_face_state(poster_bytes) is False:
                         first_outcome = (source, tuple(
                             (build_detail or {}).get("window") or ()))
                         poster_bytes, kind, build_detail = \
@@ -902,33 +931,78 @@ class AdultCoverMixin:
                     # A frame win above keeps its own name.
                     source = "ave-redo" if source.endswith("-redo") \
                         else "ave"
-        first = {}
+        candidate_source = source
+        existing_poster = next(
+            (stem + "-poster.jpg" for stem in stems
+             if os.path.lexists(stem + "-poster.jpg")), None)
+        has_existing_poster = existing_poster is not None
+        if has_existing_poster:
+            source = existing_source or "existing"
+        first_poster = existing_poster
         for stem in stems:
-            for suffix, payload in (("-poster.jpg", poster_bytes),
-                                    (".jpg", backdrop_bytes)):
-                target = stem + suffix
-                validate_path(target, self._adult_library_root, include_root=False)
-                if os.path.lexists(target):
-                    continue
+            target = stem + "-poster.jpg"
+            validate_path(target, self._adult_library_root,
+                          include_root=False)
+            if os.path.lexists(target):
+                if os.path.islink(target) or not os.path.isfile(target):
+                    raise SafetyError("海报目标不是普通文件")
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if first_poster:
+                os.link(first_poster, target)
+                source_stat = os.lstat(first_poster)
+                verify_written_file(
+                    target, self._adult_library_root,
+                    (source_stat.st_dev, source_stat.st_ino))
+            elif poster_bytes is not None:
+                atomic_write_bytes(target, poster_bytes)
+                verify_written_file(target, self._adult_library_root)
+                first_poster = target
+
+        first_backdrop = None
+        for stem in stems:
+            target = stem + ".jpg"
+            validate_path(target, self._adult_library_root,
+                          include_root=False)
+            if os.path.lexists(target):
+                if os.path.islink(target) or not os.path.isfile(target):
+                    logger.warning(
+                        f"浣熊 背景图目标不是普通文件，保留原文件: {target}")
+                continue
+            if backdrop_bytes is None:
+                continue
+            try:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                if suffix not in first:
-                    atomic_write_bytes(target, payload)
-                    first[suffix] = target
-                    verify_written_file(target, self._adult_library_root)
-                else:
-                    os.link(first[suffix], target)
-                    first_stat = os.lstat(first[suffix])
+                if first_backdrop:
+                    os.link(first_backdrop, target)
+                    source_stat = os.lstat(first_backdrop)
                     verify_written_file(
                         target, self._adult_library_root,
-                        (first_stat.st_dev, first_stat.st_ino))
+                        (source_stat.st_dev, source_stat.st_ino))
+                else:
+                    atomic_write_bytes(target, backdrop_bytes)
+                    verify_written_file(target, self._adult_library_root)
+                    first_backdrop = target
+            except (OSError, SafetyError) as exc:
+                logger.warning(
+                    f"浣熊 背景图降级失败（保留海报） {target}: "
+                    f"{type(exc).__name__}")
         if stems:
-            self._adult_alias_emby_images(
-                os.path.dirname(stems[0]), os.path.basename(stems[0]))
+            try:
+                self._adult_alias_emby_images(
+                    os.path.dirname(stems[0]), os.path.basename(stems[0]))
+            except (OSError, SafetyError) as exc:
+                logger.warning(
+                    f"浣熊 Emby 图片别名降级失败（保留主海报） "
+                    f"{type(exc).__name__}")
         # RT18 gate 4: the winning build's geometry plus the full
         # source chain become the entry's poster provenance.
         detail_out = {"chain": self._cover_chain, "kind": source}
         if build_detail:
             detail_out.update(build_detail)
+        detail_out["kind"] = source
+        if has_existing_poster:
+            detail_out["candidate_kind"] = candidate_source
         if detail_out.get("source_size") is None \
                 and poster_bytes is not None:
             try:
@@ -978,9 +1052,20 @@ class AdultCoverMixin:
             with Image.open(io.BytesIO(data)) as image:
                 image.load()
         except Exception as exc:
+            # Undecodable cover: write nothing and report the
+            # poster as missing; the metadata landing itself
+            # must not abort (and this is not a JavDB account
+            # failure, so it must not feed the breaker).
             logger.warning(
                 f"浣熊 西方封面解码失败: {type(exc).__name__}")
-            raise JavDBProtocolError() from exc
+            self._note_route("western_cover", "error",
+                             error=type(exc).__name__)
+            self._last_cover_detail = {
+                "chain": self._cover_chain, "kind": "missing",
+                "source_size": None, "window": None,
+                "panel_left": None, "panel_confident": None,
+                "layout": None, "veto": None}
+            return "missing"
         self._note_route("western_cover", "ok", data)
         for stem in stems:
             self._adult_write_image(stem + "-poster.jpg", data)
@@ -1160,8 +1245,7 @@ class AdultCoverMixin:
             poster = self._adult_tight_portrait(jacket, faces)
             if poster is None:
                 continue
-            poster_faces = detect_faces(poster)
-            if poster_faces is not None and not poster_faces:
+            if self._adult_crop_face_state(poster) is False:
                 continue
             for stem in stems:
                 self._adult_write_image(
@@ -1194,15 +1278,22 @@ class AdultCoverMixin:
                 image = image.convert("RGB")
                 width, height = image.size
                 target = height * 0.70
-                if width > target:
-                    left = int((width - target) / 2)
+                faces = detect_faces(raw)
+                if width > target and faces:
+                    cx = faces[0][0] + faces[0][2] / 2
+                    left = int(min(max(cx - target / 2, 0),
+                                   width - target))
                     poster_img = image.crop(
                         (left, 0, int(left + target), height))
+                elif width > target:
+                    poster_img = image
                 else:
                     poster_img = image
                 buffer = io.BytesIO()
                 poster_img.save(buffer, "JPEG", quality=88)
                 poster = buffer.getvalue()
+                if faces and self._adult_crop_face_state(poster) is False:
+                    return False
         except Exception:
             return False
         for stem in stems:
@@ -1235,12 +1326,15 @@ class AdultCoverMixin:
         poster, kind, detail = build_poster_detail(jacket, code, faces)
         backdrop = jacket
         source = "ave"
-        if faces and kind in ("face", "face-wide"):
-            poster_faces = detect_faces(poster)
-            if poster_faces is not None and not poster_faces:
+        if faces and kind in ("face", "face-wide", "wrap",
+                              "panel", "panel-veto", "center"):
+            if self._adult_crop_face_state(poster) is False:
+                first = (kind, tuple(detail.get("window") or ()))
                 poster, kind, detail = build_poster_detail(
                     jacket, code, None)
-                if kind == "center":
+                if (kind, tuple(detail.get("window") or ())) == first:
+                    poster, kind = jacket, "original"
+                elif kind == "center":
                     frame = self._adult_frame_image_bytes(name, stems)
                     if frame is not None:
                         poster = backdrop = frame

@@ -144,6 +144,25 @@ def adult_code_of(text):
     return None
 
 
+def adult_codes_of(text):
+    """Extract every normalized catalog number from a title component."""
+    value = _screen_value(text)
+    codes = []
+    while value:
+        hit = _code_match(value)
+        if hit is None:
+            rescued = _bracket_rescue_value(value)
+            if rescued == value:
+                break
+            value = rescued
+            continue
+        code, start, end, _rule = hit
+        if code not in codes:
+            codes.append(code)
+        value = value[:start] + " " + value[end:]
+    return tuple(codes)
+
+
 def adult_code_rule(text):
     """Which extraction rule produced adult_code_of's answer
     ("fc2" / "standard" / "hybrid" / "glued" /

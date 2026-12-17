@@ -12,15 +12,17 @@ import os
 import stat
 import time
 import uuid
-from .adult import (adult_code_conflict, adult_code_of, adult_folder_name,
+from .adult import (adult_code_of, adult_codes_of, adult_folder_name,
                     classify_part_name, episode_assignments,
                     episode_stem_name, parse_cd_stem,
                     parse_episode_stem, residue_search_token,
                     western_fallback_meta,
                     western_identity_name)
-from .common import (FALLBACK_RETRY_SECONDS, _pass_serialized,
+from .common import (FALLBACK_RETRY_SECONDS, SCRAPE_CONFLICT, SCRAPE_HIT,
+                     SCRAPE_MISS, SCRAPE_RETRY, _pass_serialized,
                      _serialized_state, _state_guard, logger)
-from .javdb import JavDBProtocolError, JavDBRateLimitError
+from .javdb import JavDBError, JavDBProtocolError, JavDBRateLimitError
+from .metadata import CoverFetchError
 from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
                      safe_remove_file, validate_path, verify_written_file)
 
@@ -49,6 +51,64 @@ class AdultMixin:
     def _adult_code_of(text):
         return adult_code_of(text)
 
+    def _adult_identity_codes(self, name, files):
+        codes = set(adult_codes_of(name))
+        for path in files:
+            if os.path.splitext(path)[1].lower() \
+                    in self._ADULT_VIDEO_EXTS:
+                codes.update(adult_codes_of(os.path.basename(path)))
+        return tuple(sorted(codes))
+
+    def _adult_set_code_conflict(self, name, codes):
+        with _state_guard(self):
+            conflicts = self._state.setdefault(
+                "adult_code_conflicts", {})
+            if len(codes) > 1:
+                normalized = list(codes)
+                current = conflicts.get(name)
+                if isinstance(current, dict) \
+                        and current.get("codes") == normalized:
+                    return False
+                conflicts[name] = {"codes": normalized,
+                                   "updated_at": int(time.time())}
+                return True
+            return conflicts.pop(name, None) is not None
+
+    def _adult_has_code_conflict(self, name, files=None):
+        # Identity is computed where the source files are
+        # already scanned (organize scan, process entry,
+        # bootstrap) and stored; scrape-side callers only
+        # consult the stored verdict -- rescanning here would
+        # walk the source entry a second time per pass
+        # (finding 5 single-walk invariant).
+        if files is None:
+            with _state_guard(self):
+                conflicts = self._state.get(
+                    "adult_code_conflicts") or {}
+                return name in conflicts
+        codes = self._adult_identity_codes(name, files)
+        changed = self._adult_set_code_conflict(name, codes)
+        if changed:
+            self._save_state()
+        return len(codes) > 1
+
+    def _adult_mark_waiting_config(self, name):
+        """未配置积压落账（feng 2026-12-17）：有番号的日系条目
+        因 JavDB 未配置而暂不入库时记一行，界面才数得出有多少
+        部在等配置。只记首次等待时刻，重复巡检不刷新。"""
+        with _state_guard(self):
+            waiting = self._state.setdefault(
+                "adult_waiting_config", {})
+            if name not in waiting:
+                waiting[name] = int(time.time())
+                return True
+            return False
+
+    def _adult_clear_waiting_config(self, name):
+        with _state_guard(self):
+            waiting = self._state.get("adult_waiting_config") or {}
+            return waiting.pop(name, None) is not None
+
     @_serialized_state
     def _adult_bootstrap(self):
         if not self._validated_pair("成人", self._adult_download_root, self._adult_library_root):
@@ -68,10 +128,17 @@ class AdultMixin:
                         lib_by_inode[f"{st.st_dev}:{st.st_ino}"] = p
             links = self._state.setdefault("adult_links", {})
             changed = False
+            identity_files = {}
             if dl_root and os.path.isdir(dl_root):
                 for dp, _dn, fn in os.walk(dl_root):
+                    relative = os.path.relpath(dp, dl_root)
+                    top_name = None if relative == "." else relative.split(os.sep, 1)[0]
                     for f in fn:
                         p = os.path.join(dp, f)
+                        if os.path.splitext(f)[1].lower() \
+                                in self._ADULT_VIDEO_EXTS:
+                            entry_name = top_name or f
+                            identity_files.setdefault(entry_name, []).append(f)
                         try:
                             st = os.stat(p)
                         except OSError:
@@ -82,6 +149,16 @@ class AdultMixin:
                             links[key] = {"lib": lib_by_inode[key], "dl": p,
                                           "title": rel.split(os.sep)[0]}
                             changed = True
+                for entry_name in os.listdir(dl_root):
+                    entry_path = os.path.join(dl_root, entry_name)
+                    if not (os.path.isdir(entry_path)
+                            or os.path.splitext(entry_name)[1].lower()
+                            in self._ADULT_VIDEO_EXTS):
+                        continue
+                    codes = self._adult_identity_codes(
+                        entry_name, identity_files.get(entry_name, ()))
+                    if self._adult_set_code_conflict(entry_name, codes):
+                        changed = True
             for key in list(links.keys()):
                 lk = links[key]
                 if not os.path.exists(lk.get("lib", "")) and not os.path.exists(lk.get("dl", "")):
@@ -242,17 +319,15 @@ class AdultMixin:
         serving account's title slot, per-account success/failure
         accounting and rotation — the same doors the scrape pass
         keeps, so the organize path (a manual run-once above all)
-        can never burst an account into a ban. Returns
-        (outcome, payload): ("meta", meta) on a hit, ("miss",
-        None) on a definite miss, ("deferred", reason) when the
-        lookup could not run or errored — unresolved is never a
-        miss, and the caller leaves the entry un-landed."""
+        can never burst an account into a ban. Returns the shared
+        hit, miss, retry, or conflict outcome; a transient failure
+        is never collapsed into a definite miss."""
         if time.time() < float(
                 self._state.get("adult_scrape_global_retry_at", 0) or 0):
-            return "deferred", "JavDB 限流冷却中，暂不入库"
+            return SCRAPE_RETRY, "JavDB 限流冷却中，暂不入库"
         served_by = self._adult_peek_user()
         if served_by is None:
-            return "deferred", "JavDB 账号都在冷却中，暂不入库"
+            return SCRAPE_RETRY, "JavDB 通道都在冷却中，暂不入库"
         self._adult_current_user = served_by
         self._adult_wait_title_slot(served_by)
         try:
@@ -266,19 +341,21 @@ class AdultMixin:
                 "浣熊 · JavDB 限流",
                 f"JavDB 请求受限，将在约 {int(retry_after)} 秒后重试。")
             self._adult_rotate_account()
-            return "deferred", "JavDB 限流，暂不入库"
+            return SCRAPE_RETRY, "JavDB 限流，暂不入库"
         except Exception as exc:
-            self._adult_note_scrape_failure(served_by)
+            if isinstance(exc, JavDBError):
+                self._adult_note_scrape_failure(served_by)
             self._adult_rotate_account()
-            return ("deferred",
+            return (SCRAPE_RETRY,
                     f"刮削暂不可用（{type(exc).__name__}），暂不入库")
         self._adult_note_scrape_success(served_by)
         # 本条的搜索已用完当前账号：轮巡到下一个账号，下一条
         # 入库从新账号开始（v0.9.86 多账号轮巡）。
         self._adult_rotate_account()
-        return ("meta", found) if found else ("miss", None)
+        return (SCRAPE_HIT, found) if found else (SCRAPE_MISS, None)
 
-    def _adult_process_entry(self, name, prefetched=None):
+    def _adult_process_entry(self, name, prefetched=None,
+                             prior_poster_source=None):
         """整理一个条目，返回 (状态, 清单指纹, 番号, 文件数, 刮削预取,
         延迟落盘计划)。计划随返回值显式传递（主-14），不再借实例
         属性在方法之间接力。prefetched 是整理扫描段同一轮一次遍历
@@ -304,28 +381,23 @@ class AdultMixin:
             return "failed", f"成人源路径无法安全读取：{exc}", None, 0, None, []
         if not files:
             return "failed", "里面没有文件", None, 0, None, []
-        code = self._adult_code_of(name)
-        conflict = adult_code_conflict(name) if code else None
-        if conflict:
-            # 筛选绊线（v2 #8）：条目名里有两个不同的番号，第一个
-            # 命中可能指向另一部片——写错正式结论是最贵的错误。
-            # 整条降为低置信：按无番号整理，不查库、也不走文件
-            # 名番号救援；留痕一行，落盘侧 apply 还会同闸再验。
+        codes = self._adult_identity_codes(name, files)
+        if self._adult_set_code_conflict(name, codes):
+            self._save_state()
+        if len(codes) > 1:
             self._audit(
-                "adult_screen_lowconf", name,
-                f"条目名含两个不同番号（{code} 与 {conflict}），"
-                "降为低置信，按无番号整理")
-            code = None
-        if not code and conflict is None:
-            codes = []
-            for path in files:
-                if os.path.splitext(path)[1].lower() in self._ADULT_VIDEO_EXTS:
-                    candidate = self._adult_code_of(os.path.basename(path))
-                    if candidate and candidate not in codes:
-                        codes.append(candidate)
-            if len(codes) == 1:
-                code = codes[0]
-            # 文件里有多个番号（如合集）时按条目原名归档，与旧版行为一致，不拒绝整理
+                "adult_code_conflict", name,
+                "目录与视频文件番号冲突：" + ", ".join(codes)
+                + "；阻断自动刮削和首次入库")
+            return (SCRAPE_CONFLICT, "目录与视频文件番号冲突，暂不处理",
+                    None, 0, None, [])
+        code = self._adult_code_of(name)
+        if not code and codes:
+            code = codes[0]
+        if self._adult_scrape_configured():
+            # 配置已补齐、条目重新被处理：不再算等配置积压。
+            self._adult_clear_waiting_config(name)
+
         try:
             dest_dir, dest_rels = self._adult_dest_plan(
                 name, code, files, is_dir, src_entry)
@@ -343,7 +415,7 @@ class AdultMixin:
         # ——刮到正式信息、或确认未收录（走兜底），都算处理完毕，
         # 结论随整理结果交给整理扫描在同一轮里落盘；刮削出错（网络、
         # 登录态失效等）属于未决，本轮不入库、记失败退避后重试。
-        # 刮削未配置（没填账号密码）时不设闸。
+        # 没有可用刮削路线时也属于未决：不创建视频硬链接，按失败退避重试。
         resolved = None
         western_identity = None
         if code and self._adult_category(name, code) == "domestic" \
@@ -372,9 +444,10 @@ class AdultMixin:
             # 的条目按未决处理，本轮不入库、下轮再来。
             outcome, payload = self._adult_gate_lookup(
                 lambda: self._adult_scrape_routed(name, code))
-            if outcome == "deferred":
+            if outcome == SCRAPE_RETRY:
                 return "deferred", payload, code, 0, None, []
-            resolved = (outcome, payload)
+            resolved = ("meta" if outcome == SCRAPE_HIT else "miss",
+                        payload)
         # 欧美条目没有番号，上面那道 JavDB 闸门与它无关：它的刮削
         # 结论在 ThePornDB 上定（JavDB 对欧美是确定的零覆盖）。
         # 备用源没配时不设闸（与 JavDB 未配置时同理）；备用源出
@@ -462,15 +535,14 @@ class AdultMixin:
                 # 同一套账号纪律、用原始 token 不变形查一次：
                 # 命中即采纳 token 为番号、按番号重算落盘计划，
                 # 结论随本轮落盘步备齐资源后才建链；明确未命中
-                # 属无结论——按既定设计裸入库 + 30 天阶梯复查
-                # （戳记在落盘成功后登记、随 done 记录保留）；
+                # 属无结论，保留 30 天复查戳并阻断首次入库。
                 # 源出错属未决。创作者签名形不走这条（其日期
                 # 串会被误读成 token），与刮削扫描的分发序一致。
                 outcome, payload = self._adult_gate_lookup(
                     lambda: self._adult_scrape(token))
-                if outcome == "deferred":
+                if outcome == SCRAPE_RETRY:
                     return "deferred", payload, code, 0, None, []
-                if outcome == "meta":
+                if outcome == SCRAPE_HIT:
                     code = token
                     try:
                         dest_dir, dest_rels = self._adult_dest_plan(
@@ -488,15 +560,35 @@ class AdultMixin:
                         time.time() + FALLBACK_RETRY_SECONDS
                     self._audit(
                         "adult_residue_miss", name,
-                        f"残差 JavDB 查询（{token}）无定论，"
-                        "裸整理加阶梯复查")
+                        f"残差 JavDB 查询（{token}）明确未命中，"
+                        "暂不入库，30 天后复查")
+        if resolved is None:
+            if residue_stamp is not None:
+                self._state.setdefault(
+                    "adult_organize_hold", {})[name] = residue_stamp
+                done_entry = self._state.get("adult_done", {}).get(name)
+                if isinstance(done_entry, dict):
+                    done_entry["residue_retry_at"] = residue_stamp
+                self._save_state()
+                return ("deferred",
+                        "残差查询明确未命中，30 天后复查，暂不入库",
+                        code, 0, None, [])
+            if code and not self._adult_scrape_configured():
+                # 有番号、非国产直查、JavDB 未配置：这部在等
+                # 配置，落账供界面报积压数量；配好后自动继续。
+                if self._adult_mark_waiting_config(name):
+                    self._save_state()
+                return ("deferred",
+                        "JavDB 还没配置，配好后自动继续入库",
+                        code, 0, None, [])
+            return ("deferred", "没有可用刮削结论，暂不入库",
+                    code, 0, None, [])
         # 剧集形落盘计划（RT36）：本轮有结论落盘（resolved 非
         # 空）且带身份、多分片的条目，落盘计划改按集号命名。
         # 结论的种类（正式 / AVE / 兜底）要到落盘步内部才分
         # 晓，而「一份同名 NFO 一部电影卡」的病对任何带插件
         # NFO 的多分片作品都成立（RT34），故触发点是「有结论
-        # 落盘」而非某个源。无结论裸落盘（刮削未配置等）保持
-        # -CD 命名不变；日后结论落盘时由改名对齐转剧集形。
+        # 落盘」而非某个源；没有结论时条目留在下载侧等待重试。
         # 文件夹名不随形状变——身份即文件夹名。
         tv_form = False
         if resolved is not None:
@@ -562,7 +654,7 @@ class AdultMixin:
         # 2026-12-03 17:14：官方封面优先、抽帧兜底）；两张产
         # 物图的目标名已在上面的统一保留里防撞。
         if code and resolved and resolved[0] == "meta" \
-                and resolved[1].get("cover") \
+                and (resolved[1].get("cover") or code) \
                 and resolved[1].get("source") != "javrate":
             try:
                 stems = []
@@ -584,8 +676,9 @@ class AdultMixin:
                 # except 里不打封面已备标记，与原先管线外预下载失
                 # 败被吞掉的净效果一致：落盘步照常重试完整管线。
                 poster_source = self._adult_place_cover_images(
-                    stems, resolved[1]["cover"], code=code,
-                    previews=resolved[1].get("previews"), name=name)
+                    stems, resolved[1].get("cover"), code=code,
+                    previews=resolved[1].get("previews"), name=name,
+                    existing_source=prior_poster_source)
                 # 预置成功：给刮削结论打上封面已备标记，同一轮
                 # 的落盘步据此跳过第二次封面拉取与海报管线
                 # （审查 P1-1）；预置失败走不到这里，落盘步
@@ -598,7 +691,8 @@ class AdultMixin:
                         self._last_cover_detail
                 # 两张产物图与 Emby 文件夹级图片的目标名已在
                 # 上面的统一保留里防撞（RT16）。
-            except (OSError, SafetyError, JavDBProtocolError) as exc:
+            except (OSError, SafetyError, JavDBProtocolError,
+                    CoverFetchError) as exc:
                 logger.warning(f"浣熊 成人封面预置失败（不阻塞整理） {name}: {exc}")
                 chain = getattr(self, "_cover_chain", None)
                 if chain:
@@ -677,15 +771,6 @@ class AdultMixin:
                 except OSError:
                     logger.error(f"浣熊 成人整理回滚失败，需要人工检查: {destination}")
             return "failed", f"成人整理安全检查失败：{e}", code, 0, None, []
-        if residue_stamp is not None:
-            # 残差未命中的阶梯戳记：done 记录由整理扫描在本轮
-            # 落盘后统一写入，这里先登记在占位上，扫描写记录
-            # 时保留（见 _adult_organize_pass 的记录合并）。本
-            # 方法此前的任何 _save_state 都发生在这行之前，占
-            # 位不会单独落盘被误读成已整理条目。
-            stamp_entry = self._state.setdefault(
-                "adult_done", {}).setdefault(name, {})
-            stamp_entry["residue_retry_at"] = residue_stamp
         links.update(pending_links)
         # 必须回传真实清单指纹：整理扫描靠它判断源目录没变、跳过条目；
         # 回传空串会让账本里的指纹永远对不上，条目被每轮扫描重做、
@@ -783,8 +868,20 @@ class AdultMixin:
             for held_name in list(holds):
                 if held_name not in names:
                     holds.pop(held_name, None)
+            waiting_config = self._state.get(
+                "adult_waiting_config") or {}
+            for waiting_name in list(waiting_config):
+                if waiting_name not in names:
+                    waiting_config.pop(waiting_name, None)
             todo = []
             scanned = {}
+            changed = False
+            conflicts = self._state.setdefault(
+                "adult_code_conflicts", {})
+            for conflict_name in list(conflicts):
+                if conflict_name not in names:
+                    conflicts.pop(conflict_name, None)
+                    changed = True
             for n in names:
                 try:
                     # 一次遍历同时拿指纹与文件列表（发现 5）：指纹
@@ -795,9 +892,26 @@ class AdultMixin:
                     entry = failed.setdefault(n, {"count": 0})
                     entry["count"] = min(int(entry.get("count", 0)) + 1, 12)
                     entry["reason"] = str(exc)[:120]
-                    entry["retry_at"] = time.time() + min(300 * (2 ** (entry["count"] - 1)), 86400)
+                    retry_at = time.time() + min(
+                        300 * (2 ** (entry["count"] - 1)), 86400)
+                    entry["retry_at"] = retry_at
+                    retry_label = time.strftime(
+                        "%Y-%m-%d %H:%M:%S", time.localtime(retry_at))
+                    logger.warning(
+                        f"浣熊 成人源扫描失败 {n}: {type(exc).__name__}；"
+                        f"下次重试 {retry_label}")
                     continue
                 manifest = scan[0]
+                codes = self._adult_identity_codes(n, scan[1])
+                conflict_changed = self._adult_set_code_conflict(n, codes)
+                changed = changed or conflict_changed
+                if len(codes) > 1:
+                    if conflict_changed:
+                        self._audit(
+                            "adult_code_conflict", n,
+                            "目录与视频文件番号冲突：" + ", ".join(codes)
+                            + "；阻断自动刮削和首次入库")
+                    continue
                 recorded = done.get(n)
                 retry = float(failed.get(n, {}).get("retry_at", 0) or 0)
                 if recorded and "manifest" not in recorded:
@@ -829,10 +943,12 @@ class AdultMixin:
             # 从没失败过的新条目（retry_at=0）排最前。原先纯
             # 字母序下，5 部永久失败的片子占满每轮的 limit 个
             # 名额，第 6 部（SSNI-497）永远轮不上、被饿死。
+            waiting_now = self._state.get(
+                "adult_waiting_config") or {}
             todo.sort(key=lambda n: (
+                n in waiting_now,
                 float(failed.get(n, {}).get("retry_at", 0) or 0), n))
             results = []
-            changed = False
             for name in todo[:limit]:
                 # Review 主-5: snapshot the old pairings and done
                 # record BEFORE unregistering them. They used to be
@@ -851,8 +967,12 @@ class AdultMixin:
                             saved_pairs[key] = \
                                 self._state["adult_links"].pop(key, None)
                 try:
+                    prior_meta = (saved_done or {}).get("meta") or {}
                     status, manifest, code, nfiles, resolved, deferred = \
-                        self._adult_process_entry(name, scanned.get(name))
+                        self._adult_process_entry(
+                            name, scanned.get(name),
+                            prior_poster_source=prior_meta.get(
+                                "poster_source"))
                 except Exception as exc:
                     status, manifest, code, nfiles, resolved, deferred = \
                         "failed", f"整理异常：{exc}", None, 0, None, []
@@ -864,6 +984,10 @@ class AdultMixin:
                     if saved_pairs:
                         self._state.setdefault(
                             "adult_links", {}).update(saved_pairs)
+                if status == SCRAPE_CONFLICT:
+                    failed.pop(name, None)
+                    changed = True
+                    continue
                 if status == "done":
                     # Review 主-4: the done record is stamped with an
                     # explicit incomplete marker BEFORE the scrape
@@ -891,6 +1015,7 @@ class AdultMixin:
                     failed.pop(name, None)
                     (self._state.get("adult_organize_hold")
                      or {}).pop(name, None)
+                    self._adult_clear_waiting_config(name)
                     # 视频最后落盘：先让刮削落盘步把 NFO/封面写进库
                     # 目录，再执行被暂挂的视频硬链接；落盘步按计划中
                     # 的目标名写 NFO（视频此刻还没出现，飞牛监测不会
@@ -938,10 +1063,14 @@ class AdultMixin:
                             name, {"count": prior_fail_count})
                         e["count"] = min(int(e.get("count", 0)) + 1, 12)
                         e["reason"] = landing_error[:120]
-                        e["retry_at"] = time.time() + min(
+                        retry_at = time.time() + min(
                             300 * (2 ** (e["count"] - 1)), 86400)
+                        e["retry_at"] = retry_at
+                        retry_label = time.strftime(
+                            "%Y-%m-%d %H:%M:%S", time.localtime(retry_at))
                         logger.warning(
-                            f"浣熊 成人入库未完成 {name}: {landing_error}")
+                            f"浣熊 成人入库未完成 {name}: {landing_error}；"
+                            f"下次重试 {retry_label}")
                         if landing_hard:
                             # 线路级熔断（RT27）：落盘阶段连续多部
                             # 撞上 JavDB 协议错误，说明是线路/源侧
@@ -989,8 +1118,14 @@ class AdultMixin:
                     e = failed.setdefault(name, {"count": 0})
                     e["count"] = min(int(e.get("count", 0)) + 1, 12)
                     e["reason"] = manifest
-                    e["retry_at"] = time.time() + min(300 * (2 ** (e["count"] - 1)), 86400)
-                    logger.warning(f"浣熊 成人整理失败 {name}: {manifest}")
+                    retry_at = time.time() + min(
+                        300 * (2 ** (e["count"] - 1)), 86400)
+                    e["retry_at"] = retry_at
+                    retry_label = time.strftime(
+                        "%Y-%m-%d %H:%M:%S", time.localtime(retry_at))
+                    logger.warning(
+                        f"浣熊 成人整理失败 {name}: {manifest}；"
+                        f"下次重试 {retry_label}")
                     changed = True
             # 交付集巡检兜底（RT39）：本轮整理结束后，对全部
             # 已落结论的作品复查一遍文件夹与账本交付集——任何

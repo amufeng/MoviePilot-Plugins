@@ -32,6 +32,11 @@ FALLBACK_RETRY_SECONDS = 30 * 86400
 _PREFETCH_UNSET = object()
 MEDIA_EXTS = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".iso", ".rmvb", ".flv", ".webm"}
 
+SCRAPE_HIT = "hit"
+SCRAPE_MISS = "miss"
+SCRAPE_RETRY = "retry"
+SCRAPE_CONFLICT = "conflict"
+
 
 def _serialized_state(method):
     @wraps(method)

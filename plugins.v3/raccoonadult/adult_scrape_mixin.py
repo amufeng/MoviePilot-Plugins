@@ -8,6 +8,7 @@ merge, the AVEntertainments full-record route, local
 fallback records and NFO writing (split from
 adult_mixin in v0.9.75 — pure code motion).
 """
+import copy
 import json
 import os
 import shutil
@@ -23,10 +24,11 @@ from .adult import (adult_category_of, adult_code_conflict,
                     western_fallback_meta, western_identity_name,
                     western_parse_name, western_performer_candidates,
                     western_site_hint)
-from .common import (FALLBACK_RETRY_SECONDS, PLOT_RETRY_DELAYS, _PREFETCH_UNSET,
-                     _pass_serialized, _state_guard, logger)
+from .common import (FALLBACK_RETRY_SECONDS, PLOT_RETRY_DELAYS,
+                     SCRAPE_CONFLICT, _PREFETCH_UNSET, _pass_serialized,
+                     _state_guard, logger)
 from .javdb import (JavDBClient, JavDBError, JavDBOutcomeKind,
-                    JavDBProtocolError, JavDBRateLimitError,
+                    JavDBRateLimitError,
                     pick_actor_avatar, pick_actor_id)
 from .javtxt import javtxt_lookup
 from .theporndb import TpdbAuthError, TpdbClient, TpdbOutcomeKind
@@ -47,8 +49,10 @@ from .safety import SafetyError, validate_path, verify_written_file
 _DIRECT_POSTER_SOURCES = frozenset({
     "dmm", "mgs", "prop", "ave", "ave-redo", "javrate", "asis",
     "myfans", "wrap", "wrap-redo", "panel", "panel-redo",
-    "face", "face-wide", "face-wide-redo", "face-redo",
+    "panel-veto", "panel-veto-redo", "face", "face-wide",
+    "face-wide-redo", "face-redo",
 })
+_MANUAL_TOKEN_LANE = "__manual_token__"
 
 
 def _poster_is_direct(source):
@@ -57,10 +61,9 @@ def _poster_is_direct(source):
 
 class AdultScrapeMixin:
     def _adult_scrape_configured(self):
-        """Whether JavDB scraping is configured: at least one
-        direct-login account in the rotation pool. The organize
-        gate only applies when scraping exists to be resolved."""
-        return bool(self._adult_pool())
+        """Whether JavDB has either a login account or a manual token."""
+        return bool(self._adult_pool()) or bool(
+            str(getattr(self, "_adult_javdb_token", "") or "").strip())
 
     def _adult_category(self, name, code):
         """adult_category_of with this configuration's
@@ -163,9 +166,8 @@ class AdultScrapeMixin:
         return accounts
 
     def _adult_pool(self):
-        """All direct-login accounts in rotation order: the primary
-        account (the JavDB 账号/密码 fields) first, then the extra
-        accounts, de-duplicated by username (first wins)."""
+        """Configured JavDB lanes: login accounts first, or one
+        manual-token lane when no account credentials are present."""
         pool = []
         seen = set()
         candidates = [
@@ -177,6 +179,9 @@ class AdultScrapeMixin:
             if user and password and user not in seen:
                 seen.add(user)
                 pool.append((user, password))
+        if not pool and str(
+                getattr(self, "_adult_javdb_token", "") or "").strip():
+            pool.append((_MANUAL_TOKEN_LANE, ""))
         return pool
 
     def _adult_user_cooled(self, user):
@@ -1252,6 +1257,8 @@ class AdultScrapeMixin:
         JavDB listing is the event that can flip it) and
         returns None; source errors raise, exactly like the
         coded line — unresolved is never a miss."""
+        if self._adult_has_code_conflict(name):
+            return None
         if not self._adult_scrape_configured():
             return None
         token = residue_search_token(name)
@@ -1276,6 +1283,11 @@ class AdultScrapeMixin:
                             stems_override=None):
         if not self._side_effects_allowed():
             return "blocked"
+        if self._adult_has_code_conflict(name):
+            self._audit(
+                "adult_code_conflict", name,
+                "刮削前复核发现目录与视频番号冲突，阻断自动查询")
+            return SCRAPE_CONFLICT
         entry = self._state.get("adult_done", {}).get(name) or {}
         code = entry.get("code")
         # Screening summary (v2 rule #15, reduced form): ONE
@@ -1395,7 +1407,7 @@ class AdultScrapeMixin:
                 f"浣熊 刮削结论为空诊断 {code}: "
                 f"source={meta.get('_source') or meta.get('source')} "
                 f"keys={sorted(meta)}")
-            raise JavDBProtocolError()
+            raise MetadataError("刮削结论缺少可用于入库的元数据")
         if javrate_sourced:
             # Javrate 的记录本身就是中文全字段；javtxt 是日系片
             # 的中文补齐源，对国产既无收录也无必要：不查，也
@@ -1429,15 +1441,16 @@ class AdultScrapeMixin:
                 self._adult_cover_stems(lib_dir, stems), meta["cover"])
             if javrate_poster_done:
                 meta["poster_source"] = "javrate"
-        if meta.get("cover") and not cover_done and stems \
+        if (meta.get("cover") or code) and not cover_done and stems \
                 and not javrate_sourced:
-            # 只把封面 URL 交给管线（审计 发现11）：JavDB 封面在
-            # 管线内惰性下载，DMM pl / AVE 命中时根本不下载；真
-            # 需要时下载失败照旧抛错中止本次落盘，与原先在管线
-            # 外预下载失败的语义一致。
+            # 有番号时即使 JavDB 没有 cover，也独立尝试 DMM/MGStage
+            # 官方竖版图。JavDB cover 是可选候选/背景图，失败不抹掉
+            # 已取得的官方 poster。
+            old_source = (entry.get("meta") or {}).get("poster_source")
             meta["poster_source"] = self._adult_place_cover_images(
-                self._adult_cover_stems(lib_dir, stems), meta["cover"],
-                code=code, previews=meta.get("previews"), name=name)
+                self._adult_cover_stems(lib_dir, stems), meta.get("cover"),
+                code=code, previews=meta.get("previews"), name=name,
+                existing_source=old_source)
             if getattr(self, "_last_cover_detail", None):
                 meta["poster_detail"] = self._last_cover_detail
             # 飞牛配置下清掉旧存档封面 folder.jpg；emby 配置
@@ -1477,7 +1490,7 @@ class AdultScrapeMixin:
                            "maker", "series", "score", "cover",
                            "title_zh", "plot", "actor_avatars", "poster_source",
                            "poster_frame_face", "source", "tpdb_id",
-                           "javrate_id", "previews")}
+                           "javrate_id", "previews", "poster_detail")}
         entry["meta_written_at"] = time.time()
         if meta.get("plot") and meta.get("title_zh"):
             entry.pop("plot_retry", None)
@@ -2011,7 +2024,8 @@ class AdultScrapeMixin:
                 self._adult_cover_stems(lib_dir, stems), meta["cover"])
             if getattr(self, "_last_cover_detail", None):
                 meta["poster_detail"] = self._last_cover_detail
-        if meta.get("source") in ("pornhub", "faphouse"):
+        if poster_source == "asis" \
+                and meta.get("source") in ("pornhub", "faphouse"):
             # A source-site record's poster IS the site's
             # official cover, shipped whole by the placement
             # above: the ledger names the site as the poster
@@ -2109,6 +2123,11 @@ class AdultScrapeMixin:
         """
         if not self._side_effects_allowed():
             return "blocked"
+        if self._adult_has_code_conflict(name):
+            self._audit(
+                "adult_code_conflict", name,
+                "简介补查前复核发现番号冲突，阻断自动查询")
+            return SCRAPE_CONFLICT
         entry = self._state.get("adult_done", {}).get(name) or {}
         code = entry.get("code")
         stored = entry.get("meta")
@@ -2209,9 +2228,9 @@ class AdultScrapeMixin:
                 self._state["adult_scrape_consec_fail"] = 0
 
     def _adult_note_scrape_failure(self, user):
-        """Record one consecutive failure for an account; when it
-        reaches the breaker threshold, cool that account alone
-        for _ADULT_BREAKER_COOLDOWN and notify once."""
+        """Record one consecutive failure for the serving JavDB lane."""
+        label = ("手动令牌通道" if user == _MANUAL_TOKEN_LANE
+                 else f"账号 {user}")
         # 计数与冷却戳在状态锁内一次写完（审查 P0-1）；通知是
         # 外部调用，留在锁外发。
         notify_mode = None
@@ -2240,13 +2259,13 @@ class AdultScrapeMixin:
         if notify_mode == "others":
             self._notify(
                 "浣熊 · JavDB 账号冷却",
-                f"账号 {user} 连续 {self._ADULT_BREAKER_THRESHOLD} 部"
-                "刮削失败（多为 JavDB 限流），该账号冷却 2 小时；"
+                f"{label} 连续 {self._ADULT_BREAKER_THRESHOLD} 部"
+                "刮削失败（多为 JavDB 限流），该通道冷却 2 小时；"
                 "其余账号继续轮巡刮削。")
         elif notify_mode == "all":
             self._notify(
                 "浣熊 · JavDB 刮削已暂停",
-                f"全部账号都在冷却（最后失败的是 {user}），"
+                f"全部 JavDB 通道都在冷却（最后失败的是 {label}），"
                 "刮削暂停，冷却结束自动恢复。")
 
     @_pass_serialized("_adult_pass_lock")
@@ -2267,6 +2286,80 @@ class AdultScrapeMixin:
             return ".".join(parts[:3])
         return ".".join(parts[:2])
 
+    @staticmethod
+    def _adult_retry_image_valid(path):
+        if not os.path.isfile(path) or os.path.islink(path):
+            return False
+        try:
+            from PIL import Image
+
+            with Image.open(path) as image:
+                image.verify()
+            with Image.open(path) as image:
+                image.load()
+                return image.width > 0 and image.height > 0
+        except Exception:
+            return False
+
+    def _adult_retry_targets(self, lib_dir, stems):
+        cover_stems = self._adult_cover_stems(lib_dir, stems)
+        paths = [os.path.join(lib_dir, name) for name in
+                 ("poster.jpg", "folder.jpg", "backdrop.jpg")]
+        for stem in cover_stems:
+            paths.extend((stem + "-poster.jpg", stem + ".jpg",
+                          stem + "-fanart.jpg"))
+        if getattr(self, "_media_profile", "feiniu") == "emby" \
+                and cover_stems:
+            alias_dir = os.path.dirname(cover_stems[0])
+            paths.extend(os.path.join(alias_dir, name) for name in
+                         ("poster.jpg", "folder.jpg", "backdrop.jpg"))
+        return cover_stems, list(dict.fromkeys(paths))
+
+    def _adult_retry_restore_orphans(self, lib_dir, stems):
+        _cover_stems, targets = self._adult_retry_targets(lib_dir, stems)
+        for target in targets:
+            backup = target + ".retry-bak"
+            if not os.path.lexists(backup):
+                continue
+            validate_path(target, self._adult_library_root,
+                          include_root=False)
+            validate_path(backup, self._adult_library_root,
+                          include_root=False)
+            if os.path.islink(backup) or not os.path.isfile(backup):
+                logger.error(
+                    f"浣熊 海报重试备份不是普通文件，保留待检查: {backup}")
+                continue
+            target_valid = self._adult_retry_image_valid(target)
+            backup_valid = self._adult_retry_image_valid(backup)
+            if not os.path.lexists(target):
+                os.replace(backup, target)
+            elif not target_valid and backup_valid:
+                os.unlink(target)
+                os.replace(backup, target)
+            elif target_valid and backup_valid:
+                # A valid target beside its backup means a prior retry
+                # committed the replacement but stopped before cleanup.
+                os.unlink(backup)
+                logger.info(
+                    f"浣熊 已完成海报重试的备份清理 {backup}")
+            elif target_valid:
+                os.unlink(backup)
+                logger.info(
+                    f"浣熊 清理无效海报重试备份 {backup}")
+            else:
+                logger.warning(
+                    f"浣熊 海报重试目标及备份均无法解码，保留待检查: "
+                    f"{target}, {backup}")
+
+    def _adult_retry_has_new_poster(self, name, code, fallback_dir):
+        lib_dir = self._adult_current_lib_dir(
+            name, code, fallback_dir)
+        stems = self._adult_effective_stems(lib_dir, None)
+        cover_stems, _targets = self._adult_retry_targets(lib_dir, stems)
+        return bool(cover_stems) and all(
+            self._adult_retry_image_valid(stem + "-poster.jpg")
+            for stem in cover_stems)
+
     def _adult_retry_poster(self, name):
         """One poster-retry job: fresh conclusion first, old
         art kept until the new landing succeeds.
@@ -2280,8 +2373,19 @@ class AdultScrapeMixin:
         files), and the backups are dropped; any failure
         restores them, so a retry can never leave a title
         posterless or with a half-written record."""
+        if self._adult_has_code_conflict(name):
+            self._audit(
+                "adult_code_conflict", name,
+                "海报重刮前复核发现番号冲突，阻断自动查询")
+            return SCRAPE_CONFLICT
         entry = self._state.get("adult_done", {}).get(name) or {}
         code = entry.get("code")
+        lib_dir = self._adult_current_lib_dir(
+            name, code, os.path.join(self._adult_library_root, code))
+        stems = self._adult_effective_stems(lib_dir, None)
+        validate_path(lib_dir, self._adult_library_root,
+                      include_root=False)
+        self._adult_retry_restore_orphans(lib_dir, stems)
         meta = self._adult_scrape_routed(name, code)
         if meta is None:
             with _state_guard(self):
@@ -2290,41 +2394,116 @@ class AdultScrapeMixin:
             self._audit("adult_poster_retry_miss", name,
                         f"番号 {code} 本版重刮仍无结论，保留原海报")
             return "skip"
-        lib_dir = self._adult_current_lib_dir(
-            name, code, os.path.join(self._adult_library_root, code))
-        stems = self._adult_effective_stems(lib_dir, None)
         backups = []
+        cover_stems, target_paths = self._adult_retry_targets(
+            lib_dir, stems)
+        previous_source = ((entry.get("meta") or {})
+                           .get("poster_source"))
+        previous_entry = copy.deepcopy(entry)
+
+        def restore_backups(restore_entry):
+            current_dir = self._adult_current_lib_dir(
+                name, code, lib_dir)
+            if not os.path.isdir(current_dir):
+                current_dir = lib_dir
+            for src, dst in backups:
+                rel = os.path.relpath(src, lib_dir)
+                current_src = os.path.join(current_dir, rel)
+                current_dst = current_src + ".retry-bak"
+                if not os.path.lexists(current_dst) and os.path.lexists(dst):
+                    current_src, current_dst = src, dst
+                try:
+                    if os.path.lexists(current_src):
+                        os.unlink(current_src)
+                    if os.path.lexists(current_dst):
+                        os.replace(current_dst, current_src)
+                except OSError:
+                    logger.warning(
+                        f"浣熊 海报重刮恢复旧图失败 {name}: {current_src}")
+            if restore_entry:
+                entry.clear()
+                entry.update(previous_entry)
+            else:
+                had_old_poster = any(
+                    os.path.basename(src) == "poster.jpg"
+                    or os.path.basename(src).endswith("-poster.jpg")
+                    for src, _dst in backups)
+                retained_source = previous_source or (
+                    "existing" if had_old_poster else None)
+                current_meta = entry.setdefault("meta", {})
+                if retained_source:
+                    current_meta["poster_source"] = retained_source
+                if "poster_detail" in previous_entry.get("meta", {}):
+                    current_meta["poster_detail"] = copy.deepcopy(
+                        previous_entry["meta"]["poster_detail"])
+                else:
+                    current_meta.pop("poster_detail", None)
+
         try:
             validate_path(lib_dir, self._adult_library_root,
                           include_root=False)
-            names = ["poster.jpg", "folder.jpg", "backdrop.jpg"]
-            for stem in stems:
-                base = os.path.basename(stem)
-                names += [base + "-poster.jpg", base + ".jpg",
-                          base + "-fanart.jpg"]
-            for fname in dict.fromkeys(names):
-                src = os.path.join(lib_dir, fname)
+            for src in target_paths:
+                validate_path(src, self._adult_library_root,
+                              include_root=False)
                 if os.path.lexists(src):
+                    if os.path.islink(src) or not os.path.isfile(src):
+                        raise SafetyError("海报重试目标不是普通文件")
                     dst = src + ".retry-bak"
+                    validate_path(dst, self._adult_library_root,
+                                  include_root=False)
+                    if os.path.lexists(dst):
+                        raise SafetyError("存在未处理的海报重试备份")
                     os.replace(src, dst)
                     backups.append((src, dst))
             result = self._adult_apply_scrape(
                 name, prefetched=("meta", meta))
+            if result not in ("ok", "fallback") \
+                    or not self._adult_retry_has_new_poster(
+                        name, code, lib_dir):
+                # No decodable new poster: keep the old art and
+                # its recorded source, stamp this version as
+                # tried, and skip -- never abort the pass.
+                restore_backups(restore_entry=False)
+                with _state_guard(self):
+                    entry["poster_retry_version"] = (
+                        self._poster_retry_key())
+                self._audit(
+                    "adult_poster_retry_no_poster", name,
+                    f"番号 {code} 本版重刮未生成可解码的新海报，"
+                    "保留原海报")
+                return "skip"
         except Exception:
-            for src, dst in backups:
-                try:
-                    if os.path.lexists(src):
-                        os.unlink(src)
-                    os.replace(dst, src)
-                except OSError:
-                    logger.warning(
-                        f"浣熊 海报重刮恢复旧图失败 {name}: {src}")
+            restore_backups(restore_entry=True)
             raise
-        for _src, dst in backups:
+        for src, dst in backups:
+            current_dir = self._adult_current_lib_dir(
+                name, code, lib_dir)
+            current_src = os.path.join(
+                current_dir, os.path.relpath(src, lib_dir))
+            current_dst = current_src + ".retry-bak"
+            replaced = self._adult_retry_image_valid(current_src)
+            if not replaced:
+                try:
+                    if os.path.lexists(current_src):
+                        os.unlink(current_src)
+                    if os.path.lexists(current_dst):
+                        os.replace(current_dst, current_src)
+                    elif os.path.lexists(dst):
+                        os.replace(dst, src)
+                except OSError as exc:
+                    logger.warning(
+                        f"浣熊 海报重刮恢复未替换资源失败 {name}: "
+                        f"{current_src}: {type(exc).__name__}")
+                continue
             try:
-                os.unlink(dst)
-            except OSError:
-                pass
+                if os.path.lexists(current_dst):
+                    os.unlink(current_dst)
+                elif os.path.lexists(dst):
+                    os.unlink(dst)
+            except OSError as exc:
+                logger.warning(
+                    f"浣熊 海报重刮备份清理失败 {name}: "
+                    f"{current_dst}: {type(exc).__name__}")
         with _state_guard(self):
             entry["poster_retry_version"] = (
                 self._poster_retry_key())
@@ -2360,7 +2539,12 @@ class AdultScrapeMixin:
             now = time.time()
             if now < float(self._state.get("adult_scrape_global_retry_at", 0) or 0):
                 return
+            code_conflicts = self._state.get(
+                "adult_code_conflicts") or {}
+
             def _job_eligible(entry_name, entry):
+                if entry_name in code_conflicts:
+                    return False
                 # Code-bearing entries ride the JavDB route;
                 # code-less western entries ride TPDB, and only
                 # when the backup source is configured; code-less
@@ -2387,9 +2571,12 @@ class AdultScrapeMixin:
             jobs = [(name, False) for name in todo]
             jobs += [(name, False) for name, entry in done.items()
                      if _job_eligible(name, entry) and entry.get("meta_fallback")
-                     and now >= float(entry.get("fallback_retry_at", 0) or 0)]
+                     and now >= float(entry.get("fallback_retry_at", 0) or 0)
+                     and now >= float(failed.get(name, {}).get(
+                         "retry_at", 0) or 0)]
             jobs += [(name, True) for name, entry in done.items()
-                     if entry.get("code") and entry.get("meta")
+                     if name not in code_conflicts
+                     and entry.get("code") and entry.get("meta")
                      and (not (entry.get("meta") or {}).get("plot")
                           or not (entry.get("meta") or {}).get("title_zh"))
                      and entry.get("plot_retry")
@@ -2406,7 +2593,8 @@ class AdultScrapeMixin:
                 # direct poster from retrying every tick.
                 jobs += [(name, "poster") for name, entry
                          in done.items()
-                         if entry.get("code") and entry.get("meta")
+                         if name not in code_conflicts
+                         and entry.get("code") and entry.get("meta")
                          and not _poster_is_direct(
                              (entry.get("meta") or {})
                              .get("poster_source"))
@@ -2480,7 +2668,7 @@ class AdultScrapeMixin:
                     # _adult_apply_scrape returns ok/fallback/skip/
                     # blocked — the "missing" outcome checked here
                     # before never occurs (review 主-12).
-                    if result in ("ok", "fallback"):
+                    if result in ("ok", "fallback", "skip"):
                         failed.pop(name, None)
                         if served_by is not None:
                             self._adult_note_scrape_success(served_by)
@@ -2493,7 +2681,12 @@ class AdultScrapeMixin:
                     fail["retry_at"] = retry_at
                     with _state_guard(self):
                         self._state["adult_scrape_global_retry_at"] = retry_at
-                    self._notify("浣熊 · JavDB 限流", f"JavDB 请求受限，将在约 {int(retry_after)} 秒后重试。")
+                    retry_label = time.strftime(
+                        "%Y-%m-%d %H:%M:%S", time.localtime(retry_at))
+                    self._notify(
+                        "浣熊 · JavDB 限流",
+                        f"JavDB 请求受限，将在约 {int(retry_after)} 秒后重试"
+                        f"（下次时间 {retry_label}）。")
                     processed += 1
                     self._save_state()
                     break
@@ -2501,18 +2694,28 @@ class AdultScrapeMixin:
                     fail = failed.setdefault(name, {"count": 0})
                     fail["count"] = min(int(fail.get("count", 0)) + 1, 12)
                     fail["reason"] = str(exc)[:120]
-                    fail["retry_at"] = time.time() + min(300 * (2 ** (fail["count"] - 1)), 86400)
                     if served_by is not None:
                         self._adult_note_scrape_failure(served_by)
-                    logger.warning(f"浣熊 JavDB 刮削暂时失败 {name}: {exc}")
+                    retry_at = time.time() + min(
+                        300 * (2 ** (fail["count"] - 1)), 86400)
+                    fail["retry_at"] = retry_at
+                    retry_label = time.strftime(
+                        "%Y-%m-%d %H:%M:%S", time.localtime(retry_at))
+                    logger.warning(
+                        f"浣熊 JavDB 刮削暂时失败 {name}: {exc}；"
+                        f"下次重试 {retry_label}")
                 except Exception as exc:
                     fail = failed.setdefault(name, {"count": 0})
                     fail["count"] = min(int(fail.get("count", 0)) + 1, 12)
                     fail["reason"] = type(exc).__name__
-                    fail["retry_at"] = time.time() + min(300 * (2 ** (fail["count"] - 1)), 86400)
-                    if served_by is not None:
-                        self._adult_note_scrape_failure(served_by)
-                    logger.warning(f"浣熊 成人刮削落盘失败 {name}: {type(exc).__name__}")
+                    retry_at = time.time() + min(
+                        300 * (2 ** (fail["count"] - 1)), 86400)
+                    fail["retry_at"] = retry_at
+                    retry_label = time.strftime(
+                        "%Y-%m-%d %H:%M:%S", time.localtime(retry_at))
+                    logger.warning(
+                        f"浣熊 成人刮削或落盘暂时失败 {name}: "
+                        f"{type(exc).__name__}；下次重试 {retry_label}")
                 if served_by is not None:
                     self._adult_rotate_account()
                 processed += 1
