@@ -175,6 +175,62 @@ def _check_fingerprint(st, expected_size, expected_mtime):
         raise SafetyError("目标文件修改时间与登记指纹不一致，疑似已被新文件复用")
 
 
+def verify_delete_target(twin, expected_key, twin_root, source, source_root,
+                         fp_size=None, fp_mtime=None, check_counterpart=True):
+    """Shared delete-gate core for the video / music / adult flows
+    (UNIFY-DESIGN §G): the checks that are identical across the
+    three kinds, in the same order the gates always ran them —
+    path scope, counterpart still absent (resurrection check),
+    identity (dev:ino), per-item fingerprint, single regular file.
+    Returns ``(True, "")`` or ``(False, code)`` where ``code`` is
+    one of: ``target_out_of_scope``, ``counterpart_restored``,
+    ``target_missing``, ``identity_unverifiable``,
+    ``identity_mismatch``, ``fingerprint_mismatch``,
+    ``not_regular_file``, ``not_single_link``. Callers map codes
+    to their own kind-specific reason strings (the reason wording
+    differs per kind and is asserted by tests); the codes are the
+    shared contract.
+
+    Fingerprint is per-item (``_check_fingerprint``): an item that
+    is present is compared, an absent (None) one is skipped, and
+    ``0`` is a legal value. The old video "both present or skip
+    both" reading is retired here.
+
+    ``check_counterpart`` is False only for the video generation
+    case: the counterpart path is occupied by a new-generation
+    file, so "counterpart exists" is the expected state and only
+    its identity (checked by the caller before invoking this) can
+    tell a real resurrection apart. That fork stays in the video
+    gate; it is not a property of this helper."""
+    if not twin or not source:
+        return False, "target_out_of_scope"
+    if not is_within(twin, twin_root, include_root=False) \
+            or not is_within(source, source_root, include_root=False):
+        return False, "target_out_of_scope"
+    if check_counterpart and os.path.lexists(source):
+        return False, "counterpart_restored"
+    try:
+        expected = parse_identity_key(expected_key)
+        validate_path(twin, twin_root, include_root=False)
+        validate_path(source, source_root, include_root=False)
+        st = os.lstat(twin)
+    except FileNotFoundError:
+        return False, "target_missing"
+    except (OSError, TypeError, ValueError, SafetyError):
+        return False, "identity_unverifiable"
+    if (st.st_dev, st.st_ino) != expected:
+        return False, "identity_mismatch"
+    try:
+        _check_fingerprint(st, fp_size, fp_mtime)
+    except SafetyError:
+        return False, "fingerprint_mismatch"
+    if not stat.S_ISREG(st.st_mode):
+        return False, "not_regular_file"
+    if st.st_nlink != 1:
+        return False, "not_single_link"
+    return True, ""
+
+
 def safe_remove_file(path, expected_key, allowed_roots, source_path=None, protected_roots=None,
                      expected_size=None, expected_mtime=None):
     """Remove only the recorded regular file after atomically quarantining it."""

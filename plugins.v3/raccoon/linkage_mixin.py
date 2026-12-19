@@ -12,25 +12,670 @@ The pending-deletion approval APIs live here as well.
 import copy
 import hashlib
 import os
+import stat
 import time
 import uuid
 
 from app.db.oper.transferhistory import TransferHistoryOper
 
-from .common import _serialized_state, _state_digest, logger
+from .common import (_serialized_state, _state_digest, logger,
+                     register_fingerprint, DELETE_GATE_FAILED)
 from .downloaders import tget as _dl_tget
 from .releaseinfo import (compare_by_rule_group, parse_release_for_path,
                           release_chips,
                           parse_resolution as _release_parse_resolution)
 from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_key,
-                     safe_remove_file, validate_directory_pair, validate_path,
+                     validate_directory_pair, validate_path,
                      verify_written_file)
+from .graph_store import (LEDGER_PATH_FIELDS, LIGHT_LEDGER,
+                          GraphStore, synthesize_relation)
+from .shared_lifecycle import (QUEUE_KINDS, SharedLifecycleMixin,
+                               adopt_legacy_queues, legacy_source_queue,
+                               relation_id_for)
+from .linkage_planner import plan_operations as _plan_operations
 
 
-class LinkageMixin:
-    # ============================================================
-    # 映射登记：转移记录 -> (dev,inode) 双侧路径
-    # ============================================================
+def _observe_path(path):
+    """Return a three-state path observation and its lstat result.
+
+    One lstat decides: success is ``present`` (a dangling symlink
+    is present, exactly as lexists reported it), a not-found error
+    is ``missing``, and any other OSError (permission, I/O) is
+    ``unknown`` — never ``missing``, so an unobservable endpoint
+    can never be read as deleted. This helper reports facts
+    without making any destructive-safety decision.
+    """
+    try:
+        return "present", os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing", None
+    except (OSError, TypeError, ValueError):
+        return "unknown", None
+
+
+class LinkageMixin(SharedLifecycleMixin):
+    @staticmethod
+    def _observe_path(path):
+        """Expose the three-state observation helper for callers/tests."""
+        return _observe_path(path)
+
+    def _source_operation_enabled(self, source_queue):
+        if source_queue == "pending_deletes":
+            return bool(getattr(self, "_sync_delete_enabled", False))
+        if source_queue == "music_pending":
+            return bool(getattr(self, "_music_enabled", False)
+                        and getattr(self, "_music_ready", False))
+        if source_queue == "adult_pending":
+            return bool(getattr(self, "_adult_enabled", False)
+                        and getattr(self, "_adult_ready", False))
+        return False
+
+    def _pending_operation_queue(self, source_queue=None):
+        """Compatibility import only; schema 5 has one live queue."""
+        return adopt_legacy_queues(self._state)
+
+    def _pending_operation_source(self, item):
+        return legacy_source_queue(item)
+
+    def _relationship_store(self):
+        store = getattr(self, "_graph_store_obj", None)
+        if store is None:
+            store = self._graph_store_obj = GraphStore(self)
+        # Fail fast on an unreadable durable graph, exactly as the
+        # historical eager load did: any caller touching the store
+        # learns immediately that linkage is in read-only mode.
+        store.graph()
+        return store
+
+    def _refresh_relationship_graph(self, *, write=False):
+        """Bring the in-memory graph in sync with the ledgers
+        (incremental diff, never a full rebuild/merge) and
+        optionally persist it when it changed structurally."""
+        store = self._relationship_store()
+        store.sync_ledgers()
+        if write and not store.persist_if_dirty():
+            raise RuntimeError(
+                "relationship graph could not be persisted safely")
+        return store.read_graph()
+
+    def _relationships_for_file(self, identity_key, sync=True):
+        """All relations claiming one file identity: durable graph
+        edges plus the light-ledger (music_base_map) relation
+        synthesized on the fly, since base rows no longer live in
+        the graph. Retired tombstones never reappear."""
+        store = self._relationship_store()
+        if sync:
+            store.sync_ledgers()
+        relations = store.relations_for_identity(identity_key)
+        retired = self._state.get("retired_relationships") or {}
+        relations = [relation for relation in relations
+                     if relation.get("relationship_id") not in retired]
+        entry = (self._state.get(LIGHT_LEDGER) or {}).get(identity_key)
+        if isinstance(entry, dict):
+            built = synthesize_relation(LIGHT_LEDGER, identity_key, entry)
+            if built is not None:
+                relation = built[0]
+                rid = relation["relationship_id"]
+                if rid not in retired and all(
+                        existing.get("relationship_id") != rid
+                        for existing in relations):
+                    relations.append(relation)
+        return relations
+
+    def _relation_endpoint_paths(self, store, relation):
+        paths = []
+        for endpoint_id in relation.get("endpoint_ids", []):
+            path = store.endpoint(endpoint_id).get("path")
+            if path:
+                paths.append(path)
+        if not paths:
+            fields = LEDGER_PATH_FIELDS.get(relation.get("source_ledger"))
+            evidence = relation.get("evidence") or {}
+            if fields:
+                paths = [evidence.get(field) for field in fields
+                         if evidence.get(field)]
+        return paths
+
+    def _remove_relationship_from_graph(self, relationship_id, save=True):
+        """Retire one relationship: the tombstone in main state is
+        the durable safety record (saved immediately); the graph
+        edge removal persists at the next structural persist and
+        can never revive past the tombstone."""
+        if not relationship_id:
+            return False
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            self._state.setdefault("retired_relationships", {})[relationship_id] = time.time()
+            if save and not self._save_state():
+                self._state_conflict = True
+                return False
+            try:
+                self._relationship_store().remove_relation(relationship_id)
+            except Exception as exc:
+                # Tombstone is durable; a graph that cannot load
+                # right now still cannot revive the relation.
+                logger.warning(
+                    "浣熊 关系图边移除延后（墓碑已落盘）：%s",
+                    type(exc).__name__)
+            return True
+
+    def _retire_missing_shared_relation(self, ledger, key, mapping,
+                                        source_queue, kind, audit_action,
+                                        defer_save=False):
+        """Close one missing edge while preserving live siblings."""
+        relationships = self._relationships_for_file(key, sync=False)
+        current = next((entry for entry in relationships
+                        if entry.get("source_ledger") == ledger
+                        and entry.get("source_key") == key), None)
+        if current is None:
+            return False
+        siblings = [entry for entry in relationships
+                    if entry.get("relationship_id") != current.get("relationship_id")]
+        if not siblings:
+            return False
+        store = self._relationship_store()
+        current_endpoints = set(current.get("endpoint_ids", []))
+        sibling_states = [
+            self._observe_path(path)[0]
+            for sibling in siblings
+            for endpoint_id, path in zip(
+                sibling.get("endpoint_ids", []),
+                self._relation_endpoint_paths(store, sibling))
+            if endpoint_id not in current_endpoints]
+        if "unknown" in sibling_states or "present" not in sibling_states:
+            return False
+
+        relationship_id = current.get("relationship_id")
+        self._remove_relationship_from_graph(
+            relationship_id, save=not defer_save)
+        mapping.pop(key, None)
+        store = getattr(self, "_graph_store_obj", None)
+        if store is not None:
+            store.note_entry_removed(ledger, key)
+        self._drop_relation_operations(
+            relationship_id, source_queue, key, approval_kind=kind)
+        self._audit(audit_action, key,
+                    f"当前端点已外部删除；仅注销该关系，保留 {len(siblings)} 条兄弟关系")
+        return True
+
+    def _remove_pending_operation(self, source_queue, *, key=None, item_id=None):
+        """Remove matching entries in the unified or legacy source queue."""
+        queue = self._pending_operation_queue(source_queue)
+        kept = [item for item in queue
+                if not (self._pending_operation_source(item) == source_queue
+                        and (key is None or item.get("key") == key)
+                        and (item_id is None or item.get("id") == item_id))]
+        removed = len(kept) != len(queue)
+        queue[:] = kept
+        return removed
+
+    def _observed_lanes(self):
+        """Configured/ready patrol lanes; callers may narrow them per pass."""
+        lanes = set()
+        if getattr(self, "_sync_delete_enabled", False):
+            lanes.add("video")
+        if getattr(self, "_music_enabled", False):
+            lanes.add("music")
+        if getattr(self, "_adult_enabled", False):
+            lanes.add("adult")
+        return lanes
+
+    @staticmethod
+    def _stat_record(st):
+        if st is None:
+            return None
+        return {"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
+                "mtime": int(st.st_mtime), "mtime_ns": getattr(st, "st_mtime_ns", None),
+                "mode": st.st_mode, "nlink": st.st_nlink}
+
+    @staticmethod
+    def _lexical_within(path, root):
+        """Component-wise lexical containment (no filesystem
+        access). Exact ``is_within`` equivalence for the normal
+        case is established by the caller via the directory-chain
+        check; anything unusual falls back to ``is_within``."""
+        if not path or not root:
+            return False
+        if isinstance(path, str) and isinstance(root, str) \
+                and path.startswith(root + os.sep) \
+                and "/../" not in path and "/./" not in path \
+                and not path.endswith("/.."):
+            return True
+        target = os.path.normcase(os.path.abspath(os.path.expanduser(str(path))))
+        base = os.path.normcase(os.path.abspath(os.path.expanduser(str(root))))
+        if target == base:
+            return False
+        return target.startswith(base + os.sep)
+
+    @staticmethod
+    def _chain_ok(directory, root, cache):
+        """True when every existing component of ``directory``
+        below the validated ``root`` is a non-symlink and the
+        chain is unbroken — the exact condition under which
+        ``validate_path`` accepts a path under that root and
+        ``is_within`` agrees with lexical containment. Verdicts
+        are cached per directory for the whole scan pass, so a
+        music tree pays one lstat per directory, not per file."""
+        if directory == root:
+            return True
+        cached = cache.get(directory)
+        if cached is not None:
+            return cached
+        parent = os.path.dirname(directory)
+        if parent == directory or not LinkageMixin._lexical_within(
+                directory, root) and directory != root:
+            cache[directory] = False
+            return False
+        if not LinkageMixin._chain_ok(parent, root, cache):
+            cache[directory] = False
+            return False
+        try:
+            mode = os.lstat(directory).st_mode
+        except FileNotFoundError:
+            # A missing intermediate directory is not a symlink
+            # escape: validate_path continues past ENOENT
+            # components, and realpath agrees lexically.
+            cache[directory] = True
+            return True
+        except OSError:
+            cache[directory] = False
+            return False
+        ok = stat.S_ISDIR(mode)
+        cache[directory] = ok
+        return ok
+
+    def _path_in_root(self, path, root, chain_cache, observed):
+        """Exact ``is_within(path, root, include_root=False)``
+        verdict, computed lexically when the directory chain is
+        symlink-free and the final component is not a symlink;
+        any unusual shape falls back to the realpath check."""
+        if not path or not root:
+            return False
+        if not self._lexical_within(path, root):
+            return is_within(path, root, include_root=False)
+        state, st = observed
+        if state == "present" and st is not None and stat.S_ISLNK(st.st_mode):
+            return is_within(path, root, include_root=False)
+        directory = os.path.dirname(
+            os.path.normcase(os.path.abspath(os.path.expanduser(str(path)))))
+        if self._chain_ok(directory, root, chain_cache):
+            return True
+        return is_within(path, root, include_root=False)
+
+    def _path_valid(self, path, root, chain_cache, observed):
+        """Exact ``validate_path(path, root, include_root=False)``
+        verdict for a validated root, via the cached chain check;
+        alias-shaped paths fall back to ``validate_path`` itself."""
+        if not path or not root:
+            return False
+        if not self._lexical_within(path, root):
+            try:
+                validate_path(path, root, include_root=False)
+                return True
+            except (SafetyError, OSError, TypeError, ValueError):
+                return False
+        state, st = observed
+        if state == "unknown":
+            return False
+        if state == "present" and st is not None and stat.S_ISLNK(st.st_mode):
+            return False
+        directory = os.path.dirname(
+            os.path.normcase(os.path.abspath(os.path.expanduser(str(path)))))
+        return self._chain_ok(directory, root, chain_cache)
+
+    # Lane -> ledgers scanned, in budget-priority order. Video and
+    # adult are small; music carries the 23 万-row base map and is
+    # the lane that slices across ticks under a time budget.
+    _LANE_LEDGERS = {
+        "video": ("links",),
+        "adult": ("adult_links",),
+        "music": (LIGHT_LEDGER, "music_album_map"),
+    }
+    _LANE_QUEUES = {"video": "pending_deletes", "music": "music_pending",
+                    "adult": "adult_pending"}
+
+    def _collect_shared_facts(self, lanes=None, deadline=None, cursors=None):
+        """Observe ledger endpoints for the requested lanes.
+
+        Lane-isolated and sliceable: only the requested lanes'
+        ledgers are read (no whole-state deepcopy, no graph
+        rebuild), each entry costs two lstats plus cached
+        directory-chain verdicts, and full planner facts are
+        built only for candidate entries (one side missing, or a
+        replaced library generation). With ``deadline`` +
+        ``cursors`` a lane scans in slices across ticks; the
+        cursor carries the key list, position, accumulated lane
+        errors and the directory-chain cache, so an unfinished
+        pass resumes instead of restarting — the anti-self-lock
+        half of the tick fix. Without them the pass is complete,
+        exactly as the historical collector behaved.
+        """
+        requested = set(self._observed_lanes() if lanes is None else lanes)
+        requested.intersection_update({"video", "music", "adult"})
+        store = self._relationship_store()
+        store.sync_ledgers()
+        graph = store.read_graph()
+
+        lane_roots = {"video": [], "music": [], "adult": []}
+        lane_errors = {"video": set(), "music": set(), "adult": set()}
+
+        def validated_roots(lane, pairs):
+            roots = []
+            if not pairs:
+                lane_errors[lane].add("no_configured_pair")
+            for download, library in pairs:
+                try:
+                    roots.append(validate_directory_pair(download, library))
+                except (SafetyError, OSError, TypeError, ValueError) as exc:
+                    lane_errors[lane].add(type(exc).__name__)
+            lane_roots[lane] = roots
+
+        if "video" in requested:
+            validated_roots("video", self._video_pairs())
+        if "music" in requested:
+            validated_roots("music", self._music_pairs())
+            if not getattr(self, "_music_ready", False):
+                lane_errors["music"].add("lane_not_ready")
+        if "adult" in requested:
+            if not getattr(self, "_adult_ready", False):
+                lane_errors["adult"].add("lane_not_ready")
+            adult_pair = (getattr(self, "_adult_download_root", ""),
+                          getattr(self, "_adult_library_root", ""))
+            validated_roots("adult", [adult_pair] if all(adult_pair) else [])
+
+        pending = list(self._state.get("operation_pending") or [])
+        approvals = list(self._state.get("pending_approval") or [])
+        inflight = self._state.get("inflight_actions") or {}
+        activity = {"pending_count": len(pending),
+                    "approval_count": len(approvals),
+                    "inflight_count": len(inflight)}
+
+        def queue_keys(items):
+            keys = set()
+            for item in items:
+                if isinstance(item, dict):
+                    source = item.get("source_queue") or {
+                        "file": "pending_deletes", "music": "music_pending",
+                        "adult": "adult_pending"}.get(item.get("kind"))
+                    keys.add((source, str(item.get("key"))))
+            return keys
+
+        pending_keys = queue_keys(pending)
+        approval_keys = queue_keys(approvals)
+        inflight_keys = set()
+        for record in inflight.values():
+            if not isinstance(record, dict):
+                continue
+            candidates = [record.get("item")] + list(record.get("items") or [])
+            inflight_keys.update(queue_keys(
+                [item for item in candidates if isinstance(item, dict)]))
+        retired = self._state.get("retired_relationships") or {}
+
+        facts = []
+        observations = []
+        lane_cursors = {}
+        graph_relations = {}
+        graph_endpoints = {}
+        graph_current = {}
+        relationships_view = {}
+        lane_complete = {}
+
+        for lane in ("video", "adult", "music"):
+            if lane not in requested:
+                continue
+            cursor = cursors.get(lane) if cursors is not None else None
+            if cursor is None:
+                keys = []
+                for ledger in self._LANE_LEDGERS[lane]:
+                    mapping = self._state.get(ledger) or {}
+                    if isinstance(mapping, dict):
+                        keys.extend((ledger, str(key)) for key in mapping)
+                cursor = {"keys": keys, "index": 0, "errors": set(),
+                          "chain_cache": {}}
+                if cursors is not None:
+                    cursors[lane] = cursor
+            lane_cursors[lane] = cursor
+            chain_cache = cursor["chain_cache"]
+            errors = cursor["errors"]
+            keys = cursor["keys"]
+            index = cursor["index"]
+            processed = 0
+            while index < len(keys):
+                if deadline is not None and processed >= 256 \
+                        and time.time() >= deadline:
+                    break
+                ledger, key = keys[index]
+                index += 1
+                processed += 1
+                entry = (self._state.get(ledger) or {}).get(key)
+                if not isinstance(entry, dict):
+                    continue
+                observation = self._observe_entry(
+                    lane, ledger, key, entry, lane_roots[lane],
+                    chain_cache, errors)
+                observations.append(observation)
+                if observation["candidate"]:
+                    fact = self._candidate_fact(
+                        store, graph, observation, pending_keys,
+                        approval_keys, inflight_keys, retired)
+                    observation["fact"] = fact
+                    facts.append(fact)
+                    relation = fact.get("_relation")
+                    if relation is not None:
+                        rid = relation["relationship_id"]
+                        graph_relations[rid] = relation
+                        for endpoint in relation.get("endpoints") or []:
+                            graph_endpoints[endpoint["endpoint_id"]] = endpoint
+                        relationships_view.setdefault(
+                            (ledger, key), []).append(relation)
+                    current = store.current_generation(key)
+                    if current is not None:
+                        graph_current[key] = current
+            cursor["index"] = index
+            complete = index >= len(keys)
+            lane_complete[lane] = complete
+            lane_errors[lane].update(errors)
+            if complete and cursors is not None:
+                cursors.pop(lane, None)
+
+        coverage = {}
+        enabled = self._observed_lanes()
+        for lane in ("video", "music", "adult"):
+            if lane not in enabled:
+                status, reason = "not_requested", "lane_disabled"
+            elif lane not in requested:
+                status, reason = "not_requested", "not_scanned_this_pass"
+            elif not lane_complete.get(lane, True):
+                status, reason = "partial", "scan_in_progress"
+            elif lane_errors[lane]:
+                status, reason = "blocked", sorted(lane_errors[lane])
+            else:
+                status, reason = "covered", "all configured roots and ledger facts observed"
+            coverage[lane] = {"status": status, "reason": reason,
+                              "root_pairs": len(lane_roots[lane])}
+        return {"facts": facts, "observations": observations,
+                "relationships": relationships_view,
+                "graph": {"relationships": graph_relations,
+                          "endpoints": graph_endpoints,
+                          "current_generation_by_identity": graph_current},
+                "activity": activity, "coverage": coverage,
+                "lane_complete": lane_complete,
+                "_lane_cursors": lane_cursors,
+                "required_lanes": sorted(enabled),
+                "captured_at": time.time()}
+
+    def _observe_entry(self, lane, ledger, key, entry, pairs,
+                       chain_cache, errors):
+        left_field, right_field = LEDGER_PATH_FIELDS[ledger]
+        left_path = entry.get(left_field)
+        right_path = entry.get(right_field)
+        # Pair membership: lexical match first (the normal shape);
+        # alias-shaped entries fall back to the exact realpath
+        # verdict, preserving historical eligibility.
+        pair = None
+        for download, library in pairs:
+            if self._lexical_within(left_path, library) and (
+                    self._lexical_within(right_path, download)
+                    or (lane == "music" and self._lexical_within(
+                        right_path, os.path.join(download, "MUSIC")))):
+                pair = (download, library)
+                break
+        if pair is None:
+            for download, library in pairs:
+                if is_within(left_path or "", library, include_root=False) and (
+                        is_within(right_path or "", download, include_root=False)
+                        or (lane == "music" and is_within(
+                            right_path or "", os.path.join(download, "MUSIC"),
+                            include_root=False))):
+                    pair = (download, library)
+                    break
+        observation = {
+            "lane": lane, "ledger": ledger, "key": key,
+            "source_queue": self._LANE_QUEUES[lane], "entry": entry,
+            "left_path": left_path, "right_path": right_path,
+            "pair": pair, "eligible": pair is not None,
+            "left_state": "unknown", "right_state": "unknown",
+            "left_stat": None, "right_stat": None,
+            "candidate": False, "fact": None,
+        }
+        if pair is None:
+            errors.add("ledger_pair_unmatched")
+            return observation
+        left_state, left_st = self._observe_path(left_path or "")
+        right_state, right_st = self._observe_path(right_path or "")
+        observation["left_state"] = left_state
+        observation["right_state"] = right_state
+        observation["left_stat"] = self._stat_record(left_st)
+        observation["right_stat"] = self._stat_record(right_st)
+        observation["_left_observed"] = (left_state, left_st)
+        observation["_right_observed"] = (right_state, right_st)
+        if "unknown" in (left_state, right_state):
+            errors.add("endpoint_unobservable")
+            return observation
+        states = (left_state, right_state)
+        if states in (("missing", "present"), ("present", "missing")):
+            observation["candidate"] = True
+        elif lane == "video" and states == ("present", "present"):
+            left_stat = observation["left_stat"] or {}
+            if f"{left_stat.get('dev')}:{left_stat.get('ino')}" != key:
+                observation["candidate"] = True
+        return observation
+
+    def _candidate_fact(self, store, graph, observation, pending_keys,
+                        approval_keys, inflight_keys, retired):
+        lane = observation["lane"]
+        ledger = observation["ledger"]
+        key = observation["key"]
+        entry = observation["entry"]
+        pair = observation["pair"]
+        # The chain cache lives on the cursor; candidate facts are
+        # few, so a fresh cache here costs a handful of lstats.
+        chain_cache = {}
+        if lane == "music":
+            left_roots = [pair[1]]
+            right_roots = [pair[0], os.path.join(pair[0], "MUSIC")]
+        else:
+            left_roots = [pair[1]]
+            right_roots = [pair[0]]
+        queue = observation["source_queue"]
+        suppression = []
+        if (queue, key) in pending_keys:
+            suppression.append("already_pending")
+        if (queue, key) in approval_keys:
+            suppression.append("pending_approval")
+        if (queue, key) in inflight_keys:
+            suppression.append("inflight_action")
+        if lane in ("music", "adult"):
+            rejected = self._state.get(lane + "_rejected") or {}
+            if key in rejected and time.time() - float(
+                    rejected.get(key, 0) or 0) < 30 * 86400:
+                suppression.append("recently_rejected")
+        if entry.get("delete_rejected"):
+            suppression.append("delete_rejected")
+        if lane == "video" and getattr(self, "_dry_run", False) \
+                and entry.get("dry_notified"):
+            suppression.append("dry_run_already_notified")
+        if lane == "video":
+            left_missing_reason, right_missing_reason = (
+                "媒体库里的文件已删除", "下载目录里的文件已删除")
+            left_missing_scene, right_missing_scene = (
+                self.SCENE_LIBRARY_DELETED, self.SCENE_DOWNLOAD_DELETED)
+        elif lane == "music":
+            left_missing_reason, right_missing_reason = (
+                "音乐整理目录里的整理份已消失", "音乐做种目录里的原件已消失")
+            left_missing_scene, right_missing_scene = (
+                self.SCENE_MUSIC_VIEW_DELETED, self.SCENE_MUSIC_SOURCE_DELETED)
+        else:
+            left_missing_reason, right_missing_reason = (
+                "成人库文件已删除", "成人下载原件已删除")
+            left_missing_scene, right_missing_scene = (
+                self.SCENE_ADULT_LIBRARY_DELETED, self.SCENE_ADULT_DOWNLOAD_DELETED)
+        relation = None
+        generation_record = None
+        if ledger == LIGHT_LEDGER:
+            built = synthesize_relation(ledger, key, entry)
+            if built is not None and built[0]["relationship_id"] not in retired:
+                relation = copy.deepcopy(built[0])
+                relation["endpoints"] = copy.deepcopy(built[1])
+                generation_record = copy.deepcopy(built[2])
+        else:
+            rid = relation_id_for(ledger, key, entry)
+            stored = store.relation(rid) if rid else None
+            if stored is not None and rid not in retired:
+                relation = copy.deepcopy(stored)
+                relation["endpoints"] = [
+                    copy.deepcopy(store.endpoint(endpoint_id))
+                    for endpoint_id in stored.get("endpoint_ids", [])]
+                generation_record = copy.deepcopy(
+                    store.generation_record(stored.get("file_generation_id")))
+        generation_id = relation.get("file_generation_id") if relation else None
+        fact = {
+            "lane": lane, "source_queue": queue, "ledger": ledger, "key": key,
+            "entry": copy.deepcopy(entry),
+            "left_path": observation["left_path"],
+            "right_path": observation["right_path"],
+            "left_state": observation["left_state"],
+            "right_state": observation["right_state"],
+            "left_stat": observation["left_stat"],
+            "right_stat": observation["right_stat"],
+            "left_path_valid": self._path_valid(
+                observation["left_path"], pair[1], chain_cache,
+                observation["_left_observed"]),
+            "right_path_valid": self._path_valid(
+                observation["right_path"], pair[0], chain_cache,
+                observation["_right_observed"]),
+            "generation_id": generation_id,
+            "left_in_scope": any(
+                self._path_in_root(observation["left_path"], root,
+                                   chain_cache, observation["_left_observed"])
+                for root in left_roots),
+            "right_in_scope": any(
+                self._path_in_root(observation["right_path"], root,
+                                   chain_cache, observation["_right_observed"])
+                for root in right_roots),
+            "eligible": True,
+            "eligibility_reason": "",
+            "left_missing_reason": left_missing_reason,
+            "right_missing_reason": right_missing_reason,
+            "left_missing_scene": left_missing_scene,
+            "right_missing_scene": right_missing_scene,
+            "suppressions": sorted(set(suppression)),
+            "relation_refs": [relation] if relation else [],
+            "generation_records": ({generation_id: generation_record}
+                                   if generation_id and generation_record
+                                   else {}),
+            "capabilities": {"gate_read_only": True, "plan_only": True,
+                             "single_link_required": True},
+            "_relation": relation,
+        }
+        return fact
+
+    def _plan_shared_operations(self, snapshot):
+        """The single judgment logic: plan operations from one snapshot."""
+        return _plan_operations(snapshot)
+
     def _validated_pair(self, label, source, destination):
         try:
             pair = validate_directory_pair(source, destination)
@@ -51,10 +696,13 @@ class LinkageMixin:
 
     @_serialized_state
     def _refresh_links_from_history(self):
-        pair = self._validated_pair("视频", self._download_root, self._library_root)
-        if not pair:
+        # 通用目录对：全部视频对逐条校验，任一有效即登记；历史行
+        # 只按其所属的有效对登记，不属于任何有效对的行跳过。
+        video_pairs = [self._validated_pair("视频", dl, lib)
+                       for dl, lib in self._video_pairs()]
+        video_pairs = [p for p in video_pairs if p]
+        if not video_pairs:
             return
-        download_root, library_root = pair
         oper = TransferHistoryOper()
         rows = []
         for day in (time.strftime("%Y-%m-%d"),
@@ -76,7 +724,9 @@ class LinkageMixin:
                 mode = str(getattr(row, "mode", "") or "")
                 if not dest or not src or mode != "link":
                     continue
-                if not is_within(dest, library_root) or not is_within(src, download_root):
+                if not any(is_within(dest, lib_r, include_root=False)
+                           and is_within(src, dl_r, include_root=False)
+                           for dl_r, lib_r in video_pairs):
                     continue
                 count = self._register_tree_links(src, dest, getattr(row, "download_hash", None),
                                                   getattr(row, "title", None))
@@ -87,10 +737,13 @@ class LinkageMixin:
             except Exception as e:
                 logger.warning(f"浣熊 整理历史暂不可登记，将重试: {type(e).__name__}")
         if time.time() - float(self._state.get("last_link_rebuild", 0)) >= 6 * 3600:
-            if self._rebuild_video_links(download_root, library_root):
+            if self._rebuild_video_links(video_pairs):
                 self._state["last_link_rebuild"] = time.time()
                 changed = True
         if changed:
+            if not self._relationship_store().persist_if_dirty():
+                logger.error("浣熊 关系图未能持久化，整理历史登记将重试")
+                return
             self._state["hist_seen"] = sorted(seen, key=str)[-2000:]
             self._save_state()
 
@@ -142,37 +795,42 @@ class LinkageMixin:
                               "fp_size": st.st_size,
                               "fp_mtime": int(st.st_mtime)}
                 added += 1
+        if added:
+            self._relationship_store().sync_ledgers({"links"})
         return added
 
-    def _video_tree_fingerprint(self, download_root, library_root):
+    def _video_tree_fingerprint(self, pairs):
         """sha256 over (directory path, mtime_ns) for every directory
-        in the download and library trees — the video counterpart of
-        _music_tree_fingerprint（音乐侧 优化3）. Only directories are
-        stat'ed. Returns None when any tree cannot be walked; the
-        caller then does the full rebuild and stores no fingerprint."""
+        in every video pair's download and library trees — the video
+        counterpart of _music_tree_fingerprint（音乐侧 优化3）. Only
+        directories are stat'ed. Returns None when any tree cannot
+        be walked; the caller then does the full rebuild and stores
+        no fingerprint. A change in any pair's tree flips the
+        combined fingerprint, so one stored key covers all pairs."""
         digest = hashlib.sha256()
         try:
-            for tree in (download_root, library_root):
-                if not os.path.isdir(tree):
-                    return None
-                for directory, dirs, _files in os.walk(tree, followlinks=False):
-                    dirs.sort()
-                    st = os.stat(directory)
-                    digest.update(
-                        f"{directory}\0{st.st_mtime_ns}\n".encode(
-                            "utf-8", "surrogateescape"))
+            for download_root, library_root in pairs:
+                for tree in (download_root, library_root):
+                    if not os.path.isdir(tree):
+                        return None
+                    for directory, dirs, _files in os.walk(tree, followlinks=False):
+                        dirs.sort()
+                        st = os.stat(directory)
+                        digest.update(
+                            f"{directory}\0{st.st_mtime_ns}\n".encode(
+                                "utf-8", "surrogateescape"))
         except OSError:
             return None
         return digest.hexdigest()
 
-    def _rebuild_video_links(self, download_root, library_root):
+    def _rebuild_video_links(self, pairs):
         """Recover current hard-link pairs without discarding missing-side history.
 
         Incremental fast path（审计 发现9, v0.9.112，与音乐侧同构）:
-        when the directory-mtime fingerprint over BOTH trees is
-        unchanged, the pairing ledger is still exact and the two
-        full file walks are skipped. The fingerprint covers every
-        directory in both trees jointly, and every pairing-relevant
+        when the directory-mtime fingerprint over ALL pairs' trees is
+        unchanged, the pairing ledger is still exact and the full
+        file walks are skipped. The fingerprint covers every
+        directory in all pairs' trees jointly, and every pairing-relevant
         event — file created, deleted, renamed, hardlink added, or
         same-path generation replacement (unlink+create /
         rename-over / temp-link+rename, including the plugin's own
@@ -192,7 +850,7 @@ class LinkageMixin:
         # change landing during the rebuild makes the stored
         # fingerprint stale and forces a full rebuild next cycle
         # (self-correcting, never the other way round).
-        fingerprint = self._video_tree_fingerprint(download_root, library_root)
+        fingerprint = self._video_tree_fingerprint(pairs)
         if (fingerprint
                 and fingerprint == self._state.get("video_tree_fingerprint")
                 and self._state.get("links")
@@ -200,181 +858,59 @@ class LinkageMixin:
                     self._state.get("video_last_full_rebuild", 0) or 0) <= 86400):
             return False
         source_index = {}
-        for base, _dirs, files in os.walk(download_root, followlinks=False):
-            for name in files:
-                path = os.path.join(base, name)
-                if os.path.islink(path):
-                    continue
-                try:
-                    st = os.stat(path)
-                except OSError:
-                    continue
-                source_index[(st.st_dev, st.st_ino)] = path
+        for download_root, _library_root in pairs:
+            for base, _dirs, files in os.walk(download_root, followlinks=False):
+                for name in files:
+                    path = os.path.join(base, name)
+                    if os.path.islink(path):
+                        continue
+                    try:
+                        st = os.stat(path)
+                    except OSError:
+                        continue
+                    source_index[(st.st_dev, st.st_ino)] = path
         links = self._state["links"]
         changed = False
-        for base, _dirs, files in os.walk(library_root, followlinks=False):
-            for name in files:
-                path = os.path.join(base, name)
-                if os.path.islink(path):
-                    continue
-                try:
-                    st = os.stat(path)
-                except OSError:
-                    continue
-                source = source_index.get((st.st_dev, st.st_ino))
-                if not source:
-                    continue
-                key = f"{st.st_dev}:{st.st_ino}"
-                old = links.get(key)
-                if old and old.get("lib") == path and old.get("dl") == source:
-                    # 路径没变的旧条目只补缺失的指纹（第 3 条），不
-                    # 覆写已有指纹：覆写会把「文件已被换代」的证据
-                    # 洗掉，执行闸就永远查不出 inode 复用。键在但
-                    # 值为空（早期条目留下的显式空值）同样算缺失，
-                    # 逐项补齐（v0.9.109）。
-                    if not old.get("fp_size") or not old.get("fp_mtime"):
-                        if not old.get("fp_size"):
-                            old["fp_size"] = st.st_size
-                        if not old.get("fp_mtime"):
-                            old["fp_mtime"] = int(st.st_mtime)
-                        changed = True
-                    continue
-                links[key] = {"lib": path, "dl": source,
-                              "hash": (old or {}).get("hash"),
-                              "title": (old or {}).get("title"),
-                              "fp_size": st.st_size,
-                              "fp_mtime": int(st.st_mtime)}
-                changed = True
+        for _download_root, library_root in pairs:
+            for base, _dirs, files in os.walk(library_root, followlinks=False):
+                for name in files:
+                    path = os.path.join(base, name)
+                    if os.path.islink(path):
+                        continue
+                    try:
+                        st = os.stat(path)
+                    except OSError:
+                        continue
+                    source = source_index.get((st.st_dev, st.st_ino))
+                    if not source:
+                        continue
+                    key = f"{st.st_dev}:{st.st_ino}"
+                    old = links.get(key)
+                    if old and old.get("lib") == path and old.get("dl") == source:
+                        # 路径没变的旧条目只补缺失的指纹（第 3 条），不
+                        # 覆写已有指纹：覆写会把「文件已被换代」的证据
+                        # 洗掉，执行闸就永远查不出 inode 复用。键在但
+                        # 值为 None（早期条目留下的显式空值）同样算缺失，
+                        # 逐项补齐（v0.9.109）。fp_size=0 与 fp_mtime=0
+                        # 是合法值（空文件），绝不能当缺失覆盖。
+                        if register_fingerprint(old, st):
+                            changed = True
+                        continue
+                    entry = {"lib": path, "dl": source,
+                             "hash": (old or {}).get("hash"),
+                             "title": (old or {}).get("title")}
+                    register_fingerprint(entry, st)
+                    links[key] = entry
+                    changed = True
         self._state["video_tree_fingerprint"] = fingerprint or ""
         self._state["video_last_full_rebuild"] = time.time()
+        self._relationship_store().sync_ledgers({"links"})
         return changed
 
 
     # ============================================================
     # 删除同步
     # ============================================================
-    @_serialized_state
-    def _detect_deletions(self):
-        if not self._validated_pair("视频", self._download_root, self._library_root):
-            return
-        links = self._state["links"]
-        pendings = self._state["pending_deletes"]
-        changed = False
-        now = time.time()
-        for key, info in list(links.items()):
-            lib, dl = info.get("lib"), info.get("dl")
-            lib_ok = bool(lib) and os.path.exists(lib)
-            dl_ok = bool(dl) and os.path.exists(dl)
-            if lib_ok:
-                # 身份新鲜度核验（第 2 条）：洗版把库文件换成新文件
-                # 时路径还在、inode 已变，只看路径存在会把旧配对判
-                # 活，旧下载文件从此永生滞留。身份不符按库侧缺失
-                # 处理（下载侧走既有单侧缺失管线），并给条目打上
-                # lib_replaced 标记，安全门据此按身份而非路径存在
-                # 判断「另一侧恢复」。lstat 失败本轮跳过核验，不误判。
-                try:
-                    lst = os.lstat(lib)
-                    if f"{lst.st_dev}:{lst.st_ino}" != key:
-                        lib_ok = False
-                        if not info.get("lib_replaced"):
-                            info["lib_replaced"] = True
-                            changed = True
-                            self._audit(
-                                "link_generation_replaced", lib,
-                                "媒体库同路径已是新文件（洗版换代），旧配对按库侧缺失处理")
-                except OSError:
-                    pass
-            if lib_ok and dl_ok:
-                info.pop("dry_notified", None)
-                if info.pop("lib_replaced", None):
-                    changed = True
-                if info.pop("nlink_blocked", None):
-                    # 配对已恢复正常：清掉一次性的跳过标记，否则这对
-                    # 日后真被硬链接数拦下时会静默跳过、不再留日志。
-                    changed = True
-                stale = [p for p in pendings if p.get("key") == key]
-                if stale:
-                    pendings[:] = [p for p in pendings if p.get("key") != key]
-                    self._audit("sync_delete_cancelled", lib, "配对文件已恢复，撤销旧待删事件")
-                    changed = True
-                if self._purge_stale_approvals("file", key):
-                    self._audit("approval_invalidated", lib, "配对文件复活，旧批准失效")
-                    changed = True
-                continue
-            if not lib_ok and not dl_ok:
-                links.pop(key, None)
-                pendings[:] = [p for p in pendings if p.get("key") != key]
-                self._purge_stale_approvals("file", key)
-                changed = True
-                continue
-            origin = "lib" if not lib_ok else "dl"
-            twin = dl if origin == "lib" else lib
-            try:
-                if twin and os.path.exists(twin) and os.lstat(twin).st_nlink != 1:
-                    if not info.get("nlink_blocked"):
-                        info["nlink_blocked"] = True
-                        changed = True
-                        logger.info(f"浣熊 跳过疑似过期登记（仍有其他硬链接）: {twin}")
-                    continue
-            except OSError:
-                continue
-            if any(p.get("key") == key for p in pendings):
-                continue
-            if info.get("delete_rejected"):
-                continue
-            if any(p.get("kind") == "file" and p.get("key") == key
-                   for p in self._state.get("pending_approval", [])):
-                continue
-            if self._dry_run and info.get("dry_notified"):
-                continue
-            # 入队即写删除原因（v0.9.102）：批准的人要能逐条看清
-            # 为什么删，不能等到展示时才临时拼。换代与单侧删除
-            # 原因不同，分别点名具体文件。
-            if info.get("lib_replaced"):
-                scene = self.SCENE_GENERATION_REPLACED
-                reason = (f"洗版换代：媒体库里的「{os.path.basename(lib or '')}」"
-                          "已经换成新文件，下载目录留着的这份是被换下来的旧文件")
-            elif origin == "lib":
-                scene = self.SCENE_LIBRARY_DELETED
-                reason = (f"媒体库里的「{os.path.basename(lib or '')}」已删除，"
-                          "下载目录里的对应文件跟着清掉")
-            else:
-                scene = self.SCENE_DOWNLOAD_DELETED
-                reason = (f"下载目录里的「{os.path.basename(dl or '')}」已删除，"
-                          "媒体库里的对应文件跟着清掉")
-            event = {
-                "id": uuid.uuid4().hex, "twin": twin, "origin": origin,
-                "hash": info.get("hash"), "title": info.get("title"), "key": key,
-                "due": now + self._delete_delay_minutes * 60,
-                "detected": now, "dry_run_at_queue": self._dry_run,
-                "reason": reason, "scene": scene,
-            }
-            if scene == self.SCENE_GENERATION_REPLACED:
-                # 洗版换代的新旧参数在入队这一刻备好存下
-                # （v0.9.105）：两版的发布名标签（制作组/源/
-                # 分辨率/编码/码率/字幕）只从文件名解析，
-                # 大小取账本指纹/磁盘；视图渲染不做任何解析
-                # 之外的重活，更没有任何媒体探测。
-                event["gen_info"] = self._generation_info(key, info, lib, dl)
-            pendings.append(event)
-            info["dry_notified"] = True
-            changed = True
-            gone_side = "媒体库" if origin == "lib" else "下载目录"
-            twin_side = "下载目录" if origin == "lib" else "媒体库"
-            act = "（试运行，仅报告）" if self._dry_run else ""
-            # 通知口径（v0.9.104）：用片名说事，不塞原始路径；
-            # 路径细节留给审计与日志。
-            subject = (f"《{info.get('title')}》" if info.get("title")
-                       else "有文件")
-            self._notify("浣熊 · 检测到删除",
-                         f"{gone_side}里的{subject}被删了。"
-                         f"{act}{self._delete_delay_minutes} 分钟后，"
-                         f"{twin_side}里的对应文件会进入待删处理。")
-            if origin == "lib":
-                self._pause_subscription_if_needed(info.get("title"), evidence=lib)
-        if changed:
-            self._save_state()
-
     def _pause_subscription_if_needed(self, title, evidence=None):
         if not title:
             return
@@ -438,133 +974,6 @@ class LinkageMixin:
             logger.error(f"浣熊 停订阅失败 {name}: {e}")
         return
 
-    def _delete_gates_pass(self, p):
-        """Fail closed unless both sides and the recorded identity still match."""
-        key = p.get("key")
-        link = self._state.get("links", {}).get(key) if isinstance(key, str) else None
-        if not isinstance(link, dict):
-            return False, "找不到有效的配对登记"
-        if p.get("origin") == "lib":
-            source, expected_twin = link.get("lib"), link.get("dl")
-            source_root, twin_root = self._library_root, self._download_root
-        elif p.get("origin") == "dl":
-            source, expected_twin = link.get("dl"), link.get("lib")
-            source_root, twin_root = self._download_root, self._library_root
-        else:
-            return False, "删除来源无效"
-        twin = p.get("twin")
-        if not source or not expected_twin or twin != expected_twin:
-            return False, "待删路径与配对登记不一致"
-        if not is_within(source, source_root, include_root=False) or not is_within(twin, twin_root, include_root=False):
-            return False, "配对路径不在已配置根目录内"
-        if not self._delete_target_allowed(twin):
-            return False, "目标位于受保护的音乐基础库"
-        if os.path.lexists(source):
-            replaced = (p.get("origin") == "lib" and link.get("lib_replaced"))
-            if not replaced:
-                return False, f"配对的另一侧已恢复或仍然存在：{source}"
-            # 换代条目（第 2 条）：源路径被新世代文件占用是预期
-            # 状态，「恢复」只认身份——身份与登记一致才是原文件
-            # 真回来了；身份不同则放行，目标侧另有身份+指纹核验。
-            try:
-                expected_key = parse_identity_key(key)
-                sst = os.lstat(source)
-            except (OSError, SafetyError):
-                return False, "文件身份或目标状态无法核验"
-            if (sst.st_dev, sst.st_ino) == expected_key:
-                return False, f"配对的另一侧已恢复或仍然存在：{source}"
-        try:
-            parse_identity_key(key)
-            validate_path(twin, twin_root, include_root=False)
-            validate_path(source, source_root, include_root=False)
-            expected = parse_identity_key(key)
-            st = os.lstat(twin)
-        except FileNotFoundError:
-            return False, "目标文件已不存在"
-        except (OSError, TypeError, ValueError, SafetyError):
-            return False, "文件身份或目标状态无法核验"
-        if len(expected) != 2 or (st.st_dev, st.st_ino) != expected:
-            return False, "目标文件身份与登记不一致"
-        # 指纹复核（第 3 条）：inode 身份对得上也可能是新世代文件
-        # 复用了同一 inode（原文件删后新文件恰落到同一 inode）；
-        # 登记时的大小/修改时间几乎不可能与新文件全同，据此分辨。
-        # 旧账本缺指纹字段的条目放行，重建会自然补齐，不误拦存量。
-        fp_size, fp_mtime = link.get("fp_size"), link.get("fp_mtime")
-        if fp_size is not None and fp_mtime is not None:
-            if st.st_size != fp_size or int(st.st_mtime) != int(fp_mtime):
-                return False, "目标文件与登记指纹不一致，疑似已被新文件复用"
-        if not os.path.isfile(twin) or os.path.islink(twin):
-            return False, "目标不再是普通文件"
-        if st.st_nlink != 1:
-            return False, "目标文件仍有其他硬链接"
-        return True, ""
-
-    def _do_delete_twin(self, p):
-        """最终校验并隔离删除配对文件；失败时绝不消费待办。"""
-        if not self._side_effects_allowed():
-            return False
-        ok, reason = self._delete_gates_pass(p)
-        if not ok:
-            action = ("sync_delete_obsolete" if "已不存在" in reason
-                      else "sync_delete_cancelled")
-            self._audit(action, p.get("twin"), reason)
-            if "指纹" in reason:
-                self._retire_stale_link(p)
-            return False
-        action_id = p.setdefault("id", uuid.uuid4().hex)
-        action_record = {"item": copy.deepcopy(p), "started": time.time(), "phase": "unlink_in_progress"}
-        inflight = self._state.setdefault("inflight_actions", {})
-        inflight[action_id] = action_record
-        if not self._save_state():
-            inflight.pop(action_id, None)
-            return False
-        twin = p.get("twin")
-        link = self._state.get("links", {}).get(p.get("key"), {})
-        source = link.get("lib") if p.get("origin") == "lib" else link.get("dl")
-        root = self._library_root if p.get("origin") == "dl" else self._download_root
-        # 换代条目（第 2 条）：库侧路径上是新世代文件，safe_remove_file
-        # 按「路径存在即另一侧恢复」判断会误拦；身份已在安全门按
-        # 登记核验过，这里不再传 source_path。
-        source_arg = None if (p.get("origin") == "lib"
-                              and link.get("lib_replaced")) else source
-        try:
-            size = safe_remove_file(twin, p.get("key"), [root], source_path=source_arg,
-                                    protected_roots=self._protected_roots(),
-                                    expected_size=link.get("fp_size"),
-                                    expected_mtime=link.get("fp_mtime"))
-        except SafetyError as e:
-            logger.warning(f"浣熊 安全闸阻止删除 {twin}: {e}")
-            self._audit("sync_delete_cancelled", twin, str(e))
-            if "指纹" in str(e):
-                self._retire_stale_link(p)
-            self._finish_action(action_id)
-            return False
-        self._state.setdefault("inflight_actions", {}).pop(action_id, None)
-        self._state.setdefault("tail_cleanup_pending", {})
-        thash = p.get("hash")
-        if thash:
-            # 同批已排队的待删不算「存活」：整季一次删净时逐集
-            # 执行，后面的集还躺在待删队列里等删，不能因为它们
-            # 此刻还在磁盘上就误判局部删除、去暂停一颗马上要清
-            # 记录的种；分流判错了也有尾清的全量清单终核兜底。
-            queued_keys = {q.get("key")
-                           for q in self._state.get("pending_deletes", [])}
-            alive = self._hash_alive_links(thash, queued_keys)
-            if not alive:
-                self._state["tail_cleanup_pending"][thash] = {
-                    "title": p.get("title"), "queued": time.time(), "source": "file_delete"}
-            else:
-                # 局部删除（第 1 条）：同种还有文件留在下载目录，
-                # 种子照常运行会把刚删的文件当未完成重新下回来，
-                # 先整颗暂停；暂停失败只记审计，不阻塞删除主流程。
-                self._pause_partially_deleted_torrent(thash, p.get("title"))
-        self._state["links"].pop(p.get("key"), None)
-        if not self._save_state():
-            return False
-        self._cleanup_empty_dirs(twin)
-        self._process_tail_cleanup_pending()
-        return True
-
     def _link_hash_groups(self):
         """按种子 hash 把 links 的键预分组（审计 发现16）。
 
@@ -604,18 +1013,6 @@ class LinkageMixin:
                     and os.path.exists(v.get("dl") or ""):
                 alive.append(v)
         return alive
-
-    def _retire_stale_link(self, p):
-        """注销指纹已失效的配对（第 3 条）：inode 被新世代文件复用
-        后，旧配对永远过不了指纹复核，留着只会每轮重复排队再取消；
-        注销后新文件由重建按新身份重新登记。"""
-        key = p.get("key")
-        if not key:
-            return
-        self._state.get("links", {}).pop(key, None)
-        self._purge_stale_approvals("file", key)
-        self._audit("link_fingerprint_stale", p.get("twin"),
-                    "配对指纹失效，已注销旧登记，新文件将按新身份重新登记")
 
     @staticmethod
     def _torrent_is_stopped(torrent) -> bool:
@@ -710,18 +1107,8 @@ class LinkageMixin:
         items = self._state.get("pending_approval", [])
         return _state_digest(items) if items else ""
 
-    # ---- 删除管线：三条流共用一套待删生命周期（审查 般-5） ----
-    # 视频 / 音乐 / 成人三条联动删除流共用：各自的待删队列
-    # （pending_deletes / music_pending / adult_pending）、上面的
-    # 共享批准批次（pending_approval + 清单指纹）、以及下面的
-    # _purge_stale_approvals 与 _run_due_pendings。三条流的
-    # 「删除前终核」刻意不同、不强行统一：
-    # - 视频 _delete_gates_pass：账本配对必须在册，缺席即否决；
-    # - 音乐 _music_gates_pass / 成人 _adult_gates_pass：账本缺席
-    #   时以待删项自带的配对快照为准，靠磁盘实况核验兜底（整理
-    #   重做会先注销旧配对，账本缺席是正常时序）；音乐另有基础
-    #   库原件禁删。三者的源文件复活检查、身份（dev+inode）
-    #   核验、唯一链接检查口径一致。
+    # Schema 5 uses one operation queue, one gate and one due lifecycle.
+    # Category labels remain presentation/provenance only.
 
     def _purge_stale_approvals(self, kind, key):
         """Drop queued approvals for one (kind, key) and flag that
@@ -738,31 +1125,21 @@ class LinkageMixin:
         self._state["approval_reconfirm_required"] = True
         return True
 
-    def _run_due_pendings(self, state_key, approval_of, execute):
-        """The shared due-pending loop of the music and adult
-        flows: wait out the due time, hand the item to the shared
-        approval batch while auto-delete is off, otherwise execute;
-        a failed execution retries in 5 minutes. The video flow
-        keeps its own loop (_execute_pending_deletes) — its gates
-        run inside the loop because its approval items are built
-        from gate evidence."""
-        pend = self._state.get(state_key, [])
-        if not pend or self._dry_run or not self._side_effects_allowed():
-            return
-        now = time.time()
-        remain = []
-        for item in list(pend):
-            if now < float(item.get("due", 0) or 0):
-                remain.append(item)
-                continue
-            if not self._auto_delete:
-                self._queue_approval(approval_of(item))
-                continue
-            if not execute(item):
-                item["due"] = now + 300
-                remain.append(item)
-        self._state[state_key] = remain
-        self._save_state()
+    _FILE_OPERATION_QUEUES = QUEUE_KINDS
+
+    def dispatch_file_operation(self, operation_type, item, *,
+                                source_queue=None, approved=False):
+        """Dispatch by operation type, never by ledger or media category."""
+        if operation_type not in ("delete-file", "restore-hardlink-version"):
+            raise ValueError("unsupported file operation type")
+        normalized = self._normalize_shared_operation(item, source_queue)
+        if normalized is None:
+            return DELETE_GATE_FAILED
+        normalized["operation_type"] = operation_type
+        result = self._execute_shared_operation(normalized, approved=approved)
+        if normalized.get("last_error"):
+            item["last_error"] = normalized["last_error"]
+        return result
 
     def _notify_approval_digest(self, force=False):
         """待删清单通知（v0.9.104 改简洁口径）：只报条数、合计
@@ -813,82 +1190,30 @@ class LinkageMixin:
         self._state.setdefault("inflight_actions", {}).pop(action_id, None)
         return self._save_state()
 
-    @_serialized_state
-    def _execute_pending_deletes(self):
-        pendings = self._state["pending_deletes"]
-        if not pendings or self._dry_run or not self._side_effects_allowed():
-            return
-        now = time.time()
-        remain = []
-        changed = False
-        self._partial_pause_seen = set()
-        self._delete_batch_link_groups = self._link_hash_groups()
-        for item in list(pendings):
-            if now < float(item.get("due", 0) or 0):
-                remain.append(item)
+    def _approved_batch_preflight_error(self, items):
+        """Refuse approval as a whole if an approved file snapshot is stale.
+
+        Runtime failures after preflight remain per-item; this pass only
+        protects the user's batch authorization from changed file topology,
+        configured-pair ownership, or recorded fingerprint facts.
+        """
+        for raw in items:
+            if raw.get("operation_type") not in (
+                    "delete-file", "restore-hardlink-version"):
                 continue
-            ok, reason = self._delete_gates_pass(item)
-            if not ok:
-                action = ("sync_delete_obsolete" if "已不存在" in reason
-                          else "sync_delete_cancelled")
-                self._audit(action, item.get("twin"), reason)
-                if "指纹" in reason:
-                    self._retire_stale_link(item)
-                changed = True
-                continue
-            if not self._auto_delete:
-                approval = {
-                    "id": uuid.uuid4().hex, "kind": "file",
-                    "twin": item.get("twin"), "origin": item.get("origin"),
-                    "hash": item.get("hash"), "title": item.get("title"),
-                    "key": item.get("key"), "event_id": item.get("id"),
-                    "detected": item.get("detected"),
-                    "reason": item.get("reason"),
-                    "scene": item.get("scene"),
-                    "gen_info": item.get("gen_info"),
-                    "evidence": item.get("last_error") or "等待时间已到，删除前检查已通过；等你在插件页批准"}
-                self._queue_approval(approval)
-                changed = True
-                continue
-            if self._is_generation_pending(item):
-                # 洗版换代（v0.9.107）：自动删除到期也按判定删
-                # 输家，不再无条件删旧版。旧版胜 → 撤销洗版；
-                # 失败按既有口径 5 分钟后复查。
-                verdict = self._pending_generation_verdict(item)
-                item["gen_verdict"] = verdict
-                self._audit(
-                    "generation_verdict", item.get("twin"),
-                    f"《{item.get('title') or ''}》自动删除判定保留"
-                    f"{'新版' if verdict['winner'] == 'new' else '旧版'}"
-                    f"（{verdict['dimension']}）：{verdict['basis']}")
-                if verdict["winner"] == "old":
-                    exec_item = dict(item)
-                    exec_item.setdefault("kind", "file")
-                    ok, why = self._execute_keep_old(exec_item)
-                    if ok:
-                        changed = True
-                        self._notify(
-                            "浣熊 · 洗版自动判定",
-                            f"《{item.get('title') or ''}》已保留旧版："
-                            f"{verdict['basis']}。新版已删除。")
-                    else:
-                        item["due"] = now + 300
-                        item["last_error"] = f"撤销洗版未完成：{why}；5 分钟后复查"
-                        remain.append(item)
-                        changed = True
-                    continue
-            if self._do_delete_twin(item):
-                changed = True
+            item = self._normalize_shared_operation(raw)
+            if item is None:
+                return "批准清单中的文件关系快照已失效"
+            if not self._source_operation_enabled(item["source_queue"]):
+                return "批准清单中的文件所属目录或联动开关已变化"
+            if "generation-replaced" in item["capabilities"]:
+                context, reason = self._shared_relation_context(item)
+                valid = context is not None
             else:
-                item["due"] = now + 300
-                item["last_error"] = "安全终核或状态保存失败；5 分钟后复查"
-                remain.append(item)
-                changed = True
-        self._partial_pause_seen = None
-        self._delete_batch_link_groups = None
-        self._state["pending_deletes"] = remain
-        if changed and not self._save_state():
-            self._state["pending_deletes"] = copy.deepcopy(pendings)
+                valid, reason = self._shared_delete_gate(item)
+            if not valid:
+                return "批准清单中的文件事实或安全快照已变化：{}".format(reason)
+        return ""
 
     @_serialized_state
     def _execute_approved_deletes(self, batch_id=None, auto=False):
@@ -914,12 +1239,19 @@ class LinkageMixin:
         if not self._side_effects_allowed():
             return dict(refused, reason="blocked",
                         message="插件当前不可执行删除（未启用、试运行或只读保护中）。")
+        if self._lifecycle_cycle_blocked():
+            return dict(refused, reason="cycle_blocked",
+                        message="本轮巡检被安全闸冻结，已停止批准执行。")
         current_batch = self._approval_digest()
         if not batch_id or batch_id != current_batch:
             self._notify("浣熊 · 批准未执行",
                          "待删清单已经变化，刚才那次批准没有执行；请打开插件页重新查看清单。")
             return dict(refused, reason="stale",
                         message="待删清单已经变化，请刷新插件页重新查看后再批准。")
+        preflight_error = self._approved_batch_preflight_error(items)
+        if preflight_error:
+            return dict(refused, reason="stale_relationship",
+                        message="待删项的目录配置、关系或指纹在批准后已变化；整批未执行，请刷新清单重新确认。")
         batch_action = "approval:" + current_batch
         inflight = self._state.setdefault("inflight_actions", {})
         if batch_action in inflight:
@@ -947,6 +1279,13 @@ class LinkageMixin:
         self._partial_pause_seen = set()
         self._delete_batch_link_groups = self._link_hash_groups()
         for index, item in enumerate(items):
+            if self._lifecycle_cycle_blocked():
+                n_skip += len(items) - index
+                for left in items[index:]:
+                    failures.append({
+                        "name": self._approval_item_view(left)["name"],
+                        "reason": "本轮影子计划不一致，已停止执行"})
+                break
             if not self._side_effects_allowed():
                 n_skip += len(items) - index
                 for left in items[index:]:
@@ -954,60 +1293,63 @@ class LinkageMixin:
                         "name": self._approval_item_view(left)["name"],
                         "reason": "执行中途插件被停用或进入只读保护，未执行"})
                 break
-            if item.get("kind") in ("file", "music", "adult"):
+            is_file_operation = item.get("operation_type") in (
+                "delete-file", "restore-hardlink-version")
+            if is_file_operation:
                 item["approved_digest"] = current_batch
                 item["approved_at"] = time.time()
             kind = item.get("kind")
             fail_reason = "安全终核未通过或动作未完成"
             try:
-                if kind == "adult":
-                    success = self._adult_execute_delete(item, approved=True)
-                    n_files += int(bool(success))
-                    if success:
-                        freed_bytes += self._approval_item_size(item)
-                elif kind == "music":
-                    success = self._music_execute_delete(item, approved=True)
-                    n_files += int(bool(success))
-                    if success:
-                        freed_bytes += self._approval_item_size(item)
-                elif kind == "record":
+                if kind == "record":
                     success = self._remove_one_record(item.get("hash"), item.get("name"),
                                                       source=item.get("source", "TR"))
                     n_records += int(bool(success))
-                elif kind == "file" \
-                        and self._approval_scene(item) \
-                        == self.SCENE_GENERATION_REPLACED:
-                    # 洗版换代：按判定删输家。判定与依据写进
-                    # 条目数据与审计，卡片上「将删除/保留」标
-                    # 记就是这个判定。
-                    verdict = self._generation_verdict(item)
-                    item["gen_verdict"] = verdict
-                    self._audit(
-                        "generation_verdict",
-                        item.get("twin") or item.get("name"),
-                        f"《{item.get('title') or ''}》判定保留"
-                        f"{'新版' if verdict['winner'] == 'new' else '旧版'}"
-                        f"（{verdict['dimension']}）：{verdict['basis']}")
-                    gen_cmp = self._generation_compare(item) or {}
-                    if verdict["winner"] == "old":
-                        success, fail_reason = \
-                            self._execute_keep_old(item)
-                        if success:
-                            gen_deleted_new += 1
-                            freed_bytes += int(
-                                gen_cmp.get("new_size") or 0)
+                elif is_file_operation:
+                    normalized = self._normalize_shared_operation(item)
+                    gen_verdict = None
+                    gen_compare = None
+                    if normalized is None or not self._source_operation_enabled(
+                            normalized["source_queue"]):
+                        success = False
+                        fail_reason = "待删项来源已失效或当前 lane 已关闭"
                     else:
-                        success = self._do_delete_twin(item)
-                        if success:
+                        if "generation-replaced" in normalized["capabilities"]:
+                            gen_verdict = self._generation_verdict(normalized)
+                            normalized["gen_verdict"] = gen_verdict
+                            gen_compare = self._generation_compare(normalized) or {}
+                            self._audit(
+                                "generation_verdict",
+                                normalized.get("target") or normalized.get("name"),
+                                f"《{normalized.get('title') or ''}》判定保留"
+                                f"{'新版' if gen_verdict['winner'] == 'new' else '旧版'}"
+                                f"（{gen_verdict['dimension']}）：{gen_verdict['basis']}")
+                            if gen_verdict["winner"] == "old":
+                                normalized["operation_type"] = "restore-hardlink-version"
+                            else:
+                                normalized["operation_type"] = "delete-file"
+                        ok, fail_reason = self._shared_delete_gate(normalized)
+                        if ok:
+                            success = self.dispatch_file_operation(
+                                normalized["operation_type"], normalized,
+                                source_queue=normalized["source_queue"], approved=True)
+                            fail_reason = ("安全终核通过并完成" if success else
+                                           normalized.get("last_error")
+                                           or "动作未完成，已保留审计供人工复核")
+                        elif "还在下载" in fail_reason or "正在下载" in fail_reason:
+                            fail_reason = "对应的种子还在下载中，已中止（什么都没动）"
+                        else:
+                            success = False
+                    n_files += int(bool(success))
+                    if success and normalized is not None:
+                        if gen_verdict is None:
+                            freed_bytes += self._approval_item_size(item)
+                        elif gen_verdict["winner"] == "old":
+                            gen_deleted_new += 1
+                            freed_bytes += int(gen_compare.get("new_size") or 0)
+                        else:
                             gen_deleted_old += 1
-                            freed_bytes += int(
-                                gen_cmp.get("old_size") or 0)
-                    n_files += int(bool(success))
-                elif kind == "file":
-                    success = self._do_delete_twin(item)
-                    n_files += int(bool(success))
-                    if success:
-                        freed_bytes += self._approval_item_size(item)
+                            freed_bytes += int(gen_compare.get("old_size") or 0)
                 else:
                     success = False
             except Exception as exc:
@@ -1077,7 +1419,12 @@ class LinkageMixin:
         失败条目由执行路径转人工复核留置，不重复尝试。"""
         if not getattr(self, "_auto_delete", False):
             return
-        items = self._state.get("pending_approval", [])
+        if self._state.get("approval_reconfirm_required"):
+            # Migrated/quarantined approvals require one explicit manual
+            # confirmation; auto-delete must never bypass that gate.
+            return
+        items = [item for item in self._state.get("pending_approval", [])
+                 if not item.get("reconfirmation_required")]
         if not items or self._dry_run \
                 or not self._side_effects_allowed():
             return
@@ -1182,7 +1529,8 @@ class LinkageMixin:
         return True
 
     def _cleanup_empty_dirs(self, file_path: str):
-        cleanup_empty_dirs(file_path, [self._library_root, self._download_root])
+        cleanup_empty_dirs(
+            file_path, [root for pair in self._video_pairs() for root in pair])
 
     @_serialized_state
     def _process_tail_cleanup_pending(self):
@@ -1325,7 +1673,7 @@ class LinkageMixin:
                              f"{subject}文件已删净，已清除 {'/'.join(removed)} 中的种子记录。")
         return ok_all
 
-    def api_status(self, **kwargs):
+    def api_status(self):
         return {"success": True, "data": {
             "links": len(self._state.get("links", {})),
             "pending_deletes": len(self._state.get("pending_deletes", [])),
@@ -1352,8 +1700,7 @@ class LinkageMixin:
     SCENE_LIBRARY_DELETED = "媒体库已删"        # 视频：媒体库侧文件被删，删下载侧孪生文件
     SCENE_DOWNLOAD_DELETED = "下载侧已删"       # 视频：下载侧文件被删，删媒体库侧孪生文件
     SCENE_MUSIC_VIEW_DELETED = "整理份已删"     # 音乐专辑：整理份被删，删做种目录原件
-    SCENE_MUSIC_SOURCE_DELETED = "原件已删"     # 音乐专辑：做种原件被删，删整理目录整理份
-    SCENE_MUSIC_BASE_DELETED = "基础库已删"     # 音乐基础：基础库原件被删，只删整理目录镜像
+    SCENE_MUSIC_SOURCE_DELETED = "原件已删"     # 音乐做种原件被删，删整理目录整理份
     SCENE_ADULT_LIBRARY_DELETED = "成人库已删"  # 成人：成人库侧被删，删下载目录原件
     SCENE_ADULT_DOWNLOAD_DELETED = "成人原件已删"  # 成人：下载目录原件被删，删成人库整理份
     SCENE_DEAD_SEED = "清死种"                  # 清死种：校验确认文件全不在，只清种子记录
@@ -1361,7 +1708,7 @@ class LinkageMixin:
     _KNOWN_SCENES = frozenset({
         SCENE_GENERATION_REPLACED, SCENE_LIBRARY_DELETED,
         SCENE_DOWNLOAD_DELETED, SCENE_MUSIC_VIEW_DELETED,
-        SCENE_MUSIC_SOURCE_DELETED, SCENE_MUSIC_BASE_DELETED,
+        SCENE_MUSIC_SOURCE_DELETED,
         SCENE_ADULT_LIBRARY_DELETED, SCENE_ADULT_DOWNLOAD_DELETED,
         SCENE_DEAD_SEED, SCENE_LINKED_DELETE})
 
@@ -1369,10 +1716,14 @@ class LinkageMixin:
         size = item.get("size") or 0
         if size:
             return int(size)
-        if item.get("kind") == "file":
-            link = self._state.get("links", {}).get(item.get("key") or "")
-            if isinstance(link, dict) and link.get("fp_size"):
-                return int(link["fp_size"])
+        if item.get("kind") in ("file", "music", "adult"):
+            fp_size = item.get("fp_size")
+            if fp_size is not None:
+                return int(fp_size)
+            if item.get("kind") == "file":
+                link = self._state.get("links", {}).get(item.get("key") or "")
+                if isinstance(link, dict) and link.get("fp_size") is not None:
+                    return int(link["fp_size"])
             twin = item.get("twin")
             if twin:
                 try:
@@ -1611,15 +1962,6 @@ class LinkageMixin:
             "downgrade_basis": basis,
         }
 
-    def _is_generation_pending(self, item):
-        """待删队列（pending_deletes）里的这条是不是洗版换代：
-        入队时 scene 已写明，再按账本 lib_replaced 标记复核
-        （标记已清说明换代状态变了，不再按洗版处理）。"""
-        if item.get("scene") != self.SCENE_GENERATION_REPLACED:
-            return False
-        link = self._state.get("links", {}).get(item.get("key") or "")
-        return isinstance(link, dict) and bool(link.get("lib_replaced"))
-
     def _pending_generation_verdict(self, item):
         """待删队列里洗版条目的判定：gen_info 里有标签就按
         当前规则组现算（v0.9.108，不采信入队时存的旧判定）；
@@ -1792,7 +2134,7 @@ class LinkageMixin:
         try:
             os.link(source, tmp)
             verify_written_file(tmp, root, identity=tuple(expected_id))
-            os.rename(tmp, target)
+            os.replace(tmp, target)
             st = os.lstat(target)
             return (st.st_dev, st.st_ino) == tuple(expected_id)
         except (OSError, SafetyError):
@@ -1813,9 +2155,9 @@ class LinkageMixin:
         新版被安全闸拦下时，先回滚换回再回报。条目在待批/待删
         队列里的归属由调用方收尾，这里不碰。通知也由调用方
         按批次统一发。返回 (成功, 人话消息)。"""
-        if item.get("kind") != "file" \
-                or self._approval_scene(item) != self.SCENE_GENERATION_REPLACED:
-            return False, "这条不是洗版换代条目，没有「删除新版」可选。"
+        if item.get("operation_type") != "restore-hardlink-version" \
+                or "generation-replaced" not in item.get("capabilities", ()):
+            return False, "这条不是可核验的洗版换代恢复操作。"
         if not self._side_effects_allowed():
             return False, "插件当前不可执行删除（未启用、试运行或只读保护中）。"
         key = item.get("key")
@@ -1833,15 +2175,13 @@ class LinkageMixin:
             return False, "旧版配对的身份记录无效，已中止。"
         if not lib or not old_dl:
             return False, "配对登记不完整，已中止。"
-        if not is_within(lib, self._library_root, include_root=False) \
-                or not is_within(old_dl, self._download_root,
-                                 include_root=False):
-            return False, "配对路径不在已配置根目录内，已中止。"
-        if not self._delete_target_allowed(old_dl):
-            return False, "旧版文件位于受保护的音乐基础库，已中止。"
+        pair = self._video_pair_for(lib, old_dl)
+        if pair is None:
+            return False, "配对不在当前视频目录对内，已中止。"
+        download_root, library_root = pair
         try:
-            validate_path(old_dl, self._download_root, include_root=False)
-            validate_path(lib, self._library_root, include_root=False)
+            validate_path(old_dl, download_root, include_root=False)
+            validate_path(lib, library_root, include_root=False)
             ost = os.lstat(old_dl)
         except (OSError, SafetyError):
             return False, "旧版文件已不存在或无法核验，已中止（什么都没动）。"
@@ -1869,14 +2209,22 @@ class LinkageMixin:
         new_id = (lst.st_dev, lst.st_ino)
         if new_id == old_id:
             return False, "媒体库里的已经是旧版文件了，不需要再撤销洗版。"
-        if recorded_new:
-            try:
-                expected_new = parse_identity_key(recorded_new)
-            except SafetyError:
-                expected_new = None
-            if expected_new is not None and new_id != expected_new:
-                return False, ("媒体库文件又换了新的一版，与入队时记录的"
-                               "新版不是同一个，已中止（什么都没动）。")
+        if not recorded_new:
+            # Stock/anomalous entries without a recorded new-generation
+            # identity cannot prove the library file is the version this
+            # operation was queued against. Fail closed to manual review
+            # instead of adopting whatever file is currently in place.
+            return False, ("这条洗版条目没有登记新版身份，无法证明媒体库"
+                           "文件就是入队时的新版，已中止并转人工复核"
+                           "（什么都没动）。")
+        try:
+            expected_new = parse_identity_key(recorded_new)
+        except SafetyError:
+            return False, ("登记的新版身份无效，已中止并转人工复核"
+                           "（什么都没动）。")
+        if new_id != expected_new:
+            return False, ("媒体库文件又换了新的一版，与入队时记录的"
+                           "新版不是同一个，已中止（什么都没动）。")
         new_key = f"{new_id[0]}:{new_id[1]}"
         if new_link_key and new_link_key != new_key:
             # 账本里的新版登记对不上当前库文件，不拿它当据。
@@ -1892,7 +2240,7 @@ class LinkageMixin:
             except OSError:
                 pass
         if new_dl is None:
-            new_dl = self._find_path_by_identity(self._download_root, new_id)
+            new_dl = self._find_path_by_identity(download_root, new_id)
         if lst.st_nlink != (2 if new_dl else 1):
             return False, ("新版文件还挂着其他硬链接，状态与入队时不同，"
                            "已中止（什么都没动）。")
@@ -1929,9 +2277,9 @@ class LinkageMixin:
                     new_link["hash"] = new_hash
                     try:
                         nst2 = os.lstat(new_dl)
-                        if not new_link.get("fp_size"):
+                        if new_link.get("fp_size") is None:
                             new_link["fp_size"] = nst2.st_size
-                        if not new_link.get("fp_mtime"):
+                        if new_link.get("fp_mtime") is None:
                             new_link["fp_mtime"] = int(nst2.st_mtime)
                     except OSError:
                         pass
@@ -1948,7 +2296,7 @@ class LinkageMixin:
                 "lib": lib, "new_key": new_key}):
             return False, "这条正在处理中或状态保存失败，请稍后再试。"
         # ① 媒体库路径换回旧版文件（临时链接 + rename，无空窗）。
-        if not self._relink_path(lib, old_dl, old_id, self._library_root):
+        if not self._relink_path(lib, old_dl, old_id, library_root):
             self._finish_action(action_id)
             self._audit("gen_kept_old_failed", lib,
                         "换回旧版链接失败，媒体库没有动")
@@ -1956,13 +2304,13 @@ class LinkageMixin:
         # ② 删新版下载文件（若有）；被安全闸拦下就回滚第 ① 步。
         if new_dl is not None:
             try:
-                safe_remove_file(
-                    new_dl, new_key, [self._download_root],
+                self._linkage_remove_file(
+                    new_dl, new_key, [download_root],
                     expected_size=(new_link or {}).get("fp_size"),
                     expected_mtime=(new_link or {}).get("fp_mtime"))
             except SafetyError as exc:
                 rolled = self._relink_path(
-                    lib, new_dl, new_id, self._library_root)
+                    lib, new_dl, new_id, library_root)
                 self._finish_action(action_id)
                 self._audit(
                     "gen_kept_old_failed", lib,
@@ -2002,9 +2350,11 @@ class LinkageMixin:
         link.pop("dry_notified", None)
         if new_link_key:
             self._state["links"].pop(new_link_key, None)
-        self._state["pending_deletes"] = [
-            p for p in self._state.get("pending_deletes", [])
-            if p.get("key") not in (key, new_link_key)]
+        self._remove_pending_operation(
+            "pending_deletes", key=key)
+        if new_link_key:
+            self._remove_pending_operation(
+                "pending_deletes", key=new_link_key)
         self._finish_action(action_id)
         # 执行后回读验证：三处都对上才算成功。
         verified = True
@@ -2107,11 +2457,9 @@ class LinkageMixin:
 
     def _derive_pending_scene(self, item):
         """按实据推导待删条目的场景标签（存量条目、旧版本入队
-        的条目）：视频看账本换代标记/审计与 origin；音乐看
-        mkind 与 twin 落在哪一侧（推不出再看 evidence 里的
-        目标侧措辞）；成人看 twin 落在哪一侧（再看 evidence
-        措辞）；种子记录恒为清死种。推导不出具体情形时给
-        兜底「联动删除」，保证条条有标签。"""
+        的条目）：视频看账本换代标记/审计与 origin；音乐与成人
+        都按配对端点关系和 evidence 推导；种子记录恒为清死种。
+        推导不出具体情形时给兜底「联动删除」，保证条条有标签。"""
         kind = item.get("kind") or ""
         if kind == "record":
             return self.SCENE_DEAD_SEED
@@ -2125,8 +2473,6 @@ class LinkageMixin:
                 return self.SCENE_DOWNLOAD_DELETED
             return self.SCENE_LINKED_DELETE
         if kind == "music":
-            if (item.get("mkind") or "") == "base":
-                return self.SCENE_MUSIC_BASE_DELETED
             twin = item.get("twin") or ""
             if twin and twin == (item.get("view") or ""):
                 # 待删目标是整理份 → 没了的是做种原件
@@ -2140,7 +2486,7 @@ class LinkageMixin:
             if "待处理目标为音乐整理目录整理份" in evidence:
                 return self.SCENE_MUSIC_SOURCE_DELETED
             if "待处理目标为整理目录镜像" in evidence:
-                return self.SCENE_MUSIC_BASE_DELETED
+                return self.SCENE_MUSIC_SOURCE_DELETED
             return self.SCENE_LINKED_DELETE
         if kind == "adult":
             twin = item.get("twin") or ""
@@ -2211,12 +2557,26 @@ class LinkageMixin:
     def _api_approval_batch(self):
         return self._approval_view()
 
-    def api_pending(self, **kwargs):
+    def api_pending(self):
         return {"success": True, "data": self._api_approval_batch()}
 
-    def api_approve_deletes(self, **kwargs):
-        batch_id = str(kwargs.get("confirmation")
-                       or kwargs.get("batch_id") or "").strip()
+    @staticmethod
+    def _approval_batch_id(confirmation, payload):
+        """清单校验值的两种到法（RT50）：页面按钮的参数由前端
+        以 JSON body 发来（payload 字典）；REST 调用可走 query
+        的 confirmation 参数。旧签名 def ...(self, **kwargs) 被
+        FastAPI 建成必填 query 参数 kwargs，两种到法都进不来，
+        按钮点了必然 422 且前端只往控制台记错、页面毫无反应。"""
+        if confirmation:
+            return str(confirmation).strip()
+        if isinstance(payload, dict):
+            return str(payload.get("confirmation")
+                       or payload.get("batch_id") or "").strip()
+        return ""
+
+    def api_approve_deletes(self, confirmation: str = "",
+                            payload: dict = None):
+        batch_id = self._approval_batch_id(confirmation, payload)
         if not batch_id:
             return {"success": False,
                     "message": "缺少清单校验值；请刷新插件页后重试。"}
@@ -2260,9 +2620,9 @@ class LinkageMixin:
         self._save_state()
         return len(items)
 
-    def api_reject_deletes(self, **kwargs):
-        confirmation = str(kwargs.get("confirmation")
-                           or kwargs.get("batch_id") or "").strip()
+    def api_reject_deletes(self, confirmation: str = "",
+                           payload: dict = None):
+        confirmation = self._approval_batch_id(confirmation, payload)
         if not confirmation:
             return {"success": False,
                     "message": "缺少清单校验值；请刷新插件页后重试。"}
@@ -2280,6 +2640,6 @@ class LinkageMixin:
             return 0
         return self._do_reject_deletes()
 
-    def api_audit(self, **kwargs):
+    def api_audit(self):
         return {"success": True, "data": self._state.get("audit", [])[-100:]}
 

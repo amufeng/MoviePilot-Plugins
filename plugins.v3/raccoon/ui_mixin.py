@@ -8,6 +8,7 @@ small node builders and disk-truth counters they use. No state
 mutation lives here beyond reading it.
 """
 import os
+import re
 import time
 from typing import List, Optional
 
@@ -28,175 +29,6 @@ class UIMixin:
                     display: flex;
                     flex-direction: column;
                     gap: 12px;
-                }
-                .raccoon-summary {
-                    display: grid;
-                    grid-template-columns: repeat(4, minmax(0, 1fr));
-                    gap: 8px;
-                }
-                .raccoon-stat {
-                    min-width: 0;
-                    padding: 10px 12px;
-                }
-                .raccoon-stat__head {
-                    display: flex;
-                    align-items: center;
-                    gap: 6px;
-                    min-width: 0;
-                    color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
-                    font-size: .75rem;
-                    font-weight: 600;
-                    line-height: 1.25;
-                    overflow: hidden;
-                    text-overflow: ellipsis;
-                    white-space: nowrap;
-                }
-                .raccoon-stat__head .v-icon {
-                    color: rgb(var(--app-card-accent-rgb));
-                }
-                .raccoon-stat__value {
-                    margin-top: 8px;
-                    font-size: 1.25rem;
-                    font-weight: 700;
-                    line-height: 1;
-                    letter-spacing: 0;
-                }
-                .raccoon-stat__meta {
-                    margin-top: 4px;
-                    color: rgba(var(--v-theme-on-surface), .56);
-                    font-size: .72rem;
-                    line-height: 1.25;
-                    white-space: nowrap;
-                    overflow: hidden;
-                    text-overflow: ellipsis;
-                }
-                .raccoon-section {
-                    min-width: 0;
-                }
-                .raccoon-section-head {
-                    display: flex;
-                    align-items: center;
-                    gap: 8px;
-                    min-height: 30px;
-                    margin-bottom: 6px;
-                }
-                .raccoon-section-title {
-                    font-size: .95rem;
-                    font-weight: 700;
-                    letter-spacing: 0;
-                }
-                .raccoon-table-wrap {
-                    /* 只管横向滚动，不自带边框/圆角：分区在渲染器里
-                    已有一层面板面，再描一层框就成了框中框。 */
-                    overflow-x: auto;
-                }
-                .raccoon-table {
-                    min-width: 560px;
-                }
-                .raccoon-table table {
-                    table-layout: fixed;
-                }
-                .raccoon-table th:first-child {
-                    width: 92px;
-                }
-                html[data-theme="transparent"] .raccoon-table,
-                html[data-theme="transparent"] .raccoon-table .v-table__wrapper,
-                html[data-theme="transparent"] .raccoon-table table,
-                html[data-theme="transparent"] .raccoon-table tbody tr,
-                .v-theme--transparent .raccoon-table,
-                .v-theme--transparent .raccoon-table .v-table__wrapper,
-                .v-theme--transparent .raccoon-table table,
-                .v-theme--transparent .raccoon-table tbody tr {
-                    background-color: transparent !important;
-                }
-                .raccoon-table th {
-                    height: 34px !important;
-                    padding: 0 8px !important;
-                    color: rgba(var(--v-theme-on-surface), .62);
-                    font-size: .75rem;
-                    font-weight: 600 !important;
-                    white-space: nowrap;
-                }
-                .raccoon-table td {
-                    height: 38px !important;
-                    padding: 0 8px !important;
-                    vertical-align: middle;
-                }
-                .raccoon-table tbody tr:last-child td {
-                    border-bottom: 0 !important;
-                }
-                .raccoon-time {
-                    width: 92px;
-                    color: rgba(var(--v-theme-on-surface), .56);
-                    font-size: .72rem;
-                    white-space: nowrap;
-                }
-                .raccoon-status-cell {
-                    width: 118px;
-                }
-                .raccoon-cell-main {
-                    overflow: hidden;
-                    text-overflow: ellipsis;
-                    white-space: nowrap;
-                    font-weight: 600;
-                    line-height: 1.2;
-                }
-                .raccoon-cell-meta {
-                    margin-top: 2px;
-                    color: rgba(var(--v-theme-on-surface), .52);
-                    font-size: .68rem;
-                    line-height: 1.1;
-                    overflow: hidden;
-                    text-overflow: ellipsis;
-                    white-space: nowrap;
-                }
-                .raccoon-feature {
-                    display: flex;
-                    align-items: flex-start;
-                    gap: 10px;
-                    padding: 7px 2px;
-                }
-                .raccoon-feature__title {
-                    font-size: .85rem;
-                    font-weight: 600;
-                    line-height: 1.3;
-                }
-                .raccoon-feature__text {
-                    margin-top: 2px;
-                    color: rgba(var(--v-theme-on-surface), .56);
-                    font-size: .75rem;
-                    line-height: 1.45;
-                }
-                @media (max-width: 720px) {
-                    .raccoon-page {
-                        gap: 10px;
-                    }
-                    .raccoon-summary {
-                        grid-template-columns: repeat(2, minmax(0, 1fr));
-                    }
-                    .raccoon-stat {
-                        padding: 8px 10px;
-                    }
-                    .raccoon-stat__value {
-                        font-size: 1.08rem;
-                    }
-                    .raccoon-table {
-                        min-width: 480px;
-                    }
-                    .raccoon-table th,
-                    .raccoon-table td {
-                        padding-left: 6px !important;
-                        padding-right: 6px !important;
-                    }
-                    .raccoon-time {
-                        width: 76px;
-                    }
-                    .raccoon-table th:first-child {
-                        width: 76px;
-                    }
-                    .raccoon-status-cell {
-                        width: 100px;
-                    }
                 }
                 /* ---- 一眼清净版式（v0.9.51，feng 选定 A 案） ---- */
                 .raccoon-hero {
@@ -224,6 +56,29 @@ class UIMixin:
                     margin-top: 5px;
                     font-size: .8rem;
                     color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+                }
+                .raccoon-patrol {
+                    border: 1px solid rgba(91,91,214,.24);
+                    border-radius: 10px;
+                    padding: 12px 14px;
+                }
+                .raccoon-patrol__title { font-size: .98rem; font-weight: 700; }
+                .raccoon-patrol__item {
+                    padding: 6px 0;
+                    border-bottom: 1px solid rgba(var(--v-theme-on-surface), .06);
+                    font-size: .82rem;
+                }
+                .raccoon-patrol__item:last-child { border-bottom: none; }
+                .raccoon-patrol__meta {
+                    margin-top: 2px;
+                    color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+                    font-size: .74rem;
+                }
+                .raccoon-patrol__actions {
+                    display: flex;
+                    flex-wrap: wrap;
+                    gap: 4px;
+                    margin-top: 6px;
                 }
                 /* ---- 待删清单卡片（v0.9.101）：有待批准项时才出现 ---- */
                 .raccoon-approval {
@@ -445,6 +300,122 @@ class UIMixin:
                 }
                 """
 
+
+    # ---- 巡逻文案：用户可见处一律中文，不直出英文状态码/开发术语 ----
+    _PATROL_LABELS = {
+        "full_missing": "文件全缺失",
+        "partial_missing": "文件部分缺失",
+        "unregistered": "站点显示种子不存在",
+        "down": "站点连接异常",
+        "tracker_down": "站点连接异常",
+        "error": "站点返回错误",
+        "account_issue": "账号信息有误（不处理）",
+        "unknown": "信息暂不可确认（保留）",
+        "dead_site": "站点域名无法解析",
+        "crossseeding": "同目录有其他任务正常",
+        "duplicate": "内容路径与种子名相同",
+        "paused": "暂停任务受到保护",
+        "paused_protected": "暂停任务受到保护",
+        "orphan_file": "孤儿文件",
+        "empty_directory": "空目录",
+        "partial_file": "下载中的半成品文件",
+        "sidecar_file": "字幕、海报等旁挂文件",
+        "protected": "受到保护",
+        "sweeper_in_progress": "正在清理中（保留）",
+    }
+    _PATROL_ACTION_LABELS = {
+        "torrent_only": "只删任务",
+        "preserve_shared": "保留文件、只删任务",
+        "recycle_files": "回收桶后删任务",
+        "permanent_delete": "永久删除",
+        "delete_empty_dir": "删除空目录",
+    }
+    _PATROL_STATUS_LABELS = {
+        "ready": "扫描完成",
+        "fuse_tripped": "候选数量超过每轮上限，本轮已停止执行",
+        "blocked_identity": "文件身份信息不完整，本轮已停止执行",
+        "blocked_ownership": "文件归属发生变化，本轮已停止执行",
+        "unknown_roots": "扫描目录无效或不可读，本轮已停止执行",
+        "not_scanned": "尚未扫描",
+    }
+    # 巡逻条目渲染上限：超出部分只报总数，不把整页撑爆。
+    _PATROL_RENDER_LIMIT = 50
+
+    @classmethod
+    def _patrol_label(cls, code):
+        return cls._PATROL_LABELS.get(code, "其他分类")
+
+    @classmethod
+    def _patrol_status_text(cls, status):
+        return cls._PATROL_STATUS_LABELS.get(
+            status, "状态暂不可确认，本轮已停止执行")
+
+    @staticmethod
+    def _gb_text(value):
+        try:
+            number = float(value or 0)
+        except (TypeError, ValueError):
+            number = 0.0
+        return f"{number / 1e9:.1f} GB"
+
+    @classmethod
+    def _patrol_user_text(cls, text):
+        """把数据层传来的原因/警告翻成用户能懂的话。
+
+        数据层个别原因仍带英文或开发术语（wanted、passkey、DNS、
+        英文保护原因、分类代码）；显示前统一翻译，未知英文代码
+        不原样上屏。
+        """
+        text = str(text or "")
+        exact = (
+            ("paused torrent is protected",
+             "暂停中的任务受到保护，不会清理"),
+            ("account/passkey issue is permanently protected",
+             "账号或站点密钥（passkey）有问题，此类任务不会清理"),
+            ("unknown/down/error/account/paused/sweeper categories "
+             "are protected",
+             "信息未确认或受到保护的任务不会清理"),
+            ("global protected tag: ", "命中保护标记："),
+            ("global protected tag:", "命中保护标记："),
+            ("wanted 文件", "种子需要的文件"),
+            ("wanted", "种子需要的文件"),
+        )
+        for old, new in exact:
+            text = text.replace(old, new)
+        # 分类/状态代码逐词翻译，避免英文代码直出。
+        codes = dict(cls._PATROL_LABELS)
+        codes.update(cls._PATROL_STATUS_LABELS)
+        codes.update(cls._PATROL_ACTION_LABELS)
+        for code in sorted(codes, key=len, reverse=True):
+            text = re.sub(r"\b" + re.escape(code) + r"\b",
+                          codes[code], text)
+        # passkey / DNS / keep 给中文说明，已带说明的不重复加。
+        text = text.replace("站点密钥（passkey）", "\x00A\x00")
+        text = re.sub(r"\bpasskey\b", "站点密钥（passkey）", text)
+        text = text.replace("\x00A\x00", "站点密钥（passkey）")
+        text = text.replace("域名解析（DNS）", "\x00B\x00")
+        text = re.sub(r"\bDNS\b", "域名解析（DNS）", text)
+        text = text.replace("\x00B\x00", "域名解析（DNS）")
+        text = re.sub(r"\bkeep\b", "keep（保留标记）", text)
+        return text
+
+    @classmethod
+    def _patrol_reason_text(cls, item, selected_action):
+        """计划项原因：孤儿原因与已选/默认动作保持一致。"""
+        if item.get("category") == "empty_directory":
+            return ("扫描范围内确认无任何文件（含隐藏文件）的空目录；"
+                    "确认后删除空目录，只能人工确认，永不自动")
+        if item.get("category") == "orphan_file":
+            action_text = {
+                "recycle_files": "确认后先放入回收桶",
+                "permanent_delete": "已选永久删除，确认后不可恢复",
+                "torrent_only": "确认后只删任务记录、保留文件",
+                "preserve_shared": "文件受到保护，确认后只删任务记录",
+            }.get(selected_action, "确认后按已选动作处理")
+            return ("扫描范围内未发现对应任务，文件身份检查通过；"
+                    + action_text)
+        return cls._patrol_user_text(item.get("reason") or "")
+
     def _directory_options(self):
         """Options for the directory selects: the automatic
         choice plus every complete MP directory entry, labeled
@@ -466,10 +437,10 @@ class UIMixin:
         """配置页（v0.9.52 按「一眼清净」A 案思路收拾；v0.9.53 按
         feng 指示去掉顶部当前姿态，v0.9.55 再去掉总开关组——
         设置页不加东西、不与简介页内容重复）：分组依次为基本设置
-        → 删片联动 → 成人整理 → 删除策略；参数紧跟所属功能，
+        → 目录 → 删片联动 → 成人联动删除 → 删除策略；参数紧跟所属功能，
         动作紧跟所属功能；长说明沉到底部备注栏（v0.9.78 起一主题
-        一条、带小标题），控件旁不挂说明。成人组与删除策略组各收进单个
-        VRow（App 渲染器把每个 VRow 各画一个面板）。"""
+        一条、带小标题），控件旁不挂说明。成人联动删除组与删除策略组
+        各收进单个 VRow（App 渲染器把每个 VRow 各画一个面板）。"""
 
         def col(content, md=None):
             props = {"cols": 12}
@@ -494,19 +465,21 @@ class UIMixin:
                 props["placeholder"] = placeholder
             return {"component": "VTextField", "props": props}
 
-        def btn(text, path, params=None):
-            event = {"api": f"plugin/{self.__class__.__name__}{path}",
-                     "method": "post"}
-            if params is not None:
-                event["params"] = params
-            return {"component": "VBtn",
-                    "props": {"variant": "tonal", "block": True},
-                    "text": text,
-                    "events": {"click": event}}
+        def select(model, label, items):
+            return {"component": "VSelect",
+                    "props": {"model": model, "label": label,
+                              "items": items}}
+
+        def textarea(model, label, placeholder):
+            return {"component": "VTextarea",
+                    "props": {"model": model, "label": label,
+                              "rows": 5, "autoGrow": True,
+                              "placeholder": placeholder}}
 
         def alert(type_, title_, text):
             return row(col([{"component": "VAlert",
                              "props": {"type": type_, "variant": "tonal",
+                                       "class": "text-pre-line",
                                        "title": title_, "text": text}}], md=12))
 
         def title(text):
@@ -517,37 +490,10 @@ class UIMixin:
         dir_items = self._directory_options()
         adult_dir_items = ([{"title": "未选择", "value": ""}]
                            + dir_items[1:])
-
-        # 轮巡备用账号行（v0.9.86）：已保存配置里有几行就渲染
-        # 几行；一行都没有时先给一行空白行（App 端没有按钮也
-        # 能填）。每行右边一个删除按钮，组尾一个「＋ 添加
-        # 账号」按钮——按钮直接改保存的配置，重新打开设置页
-        # 就能看到新行。
-        try:
-            _saved_config = self.get_config() or {}
-        except Exception:
-            _saved_config = {}
-        # 账号行只认 _adult_account_rows 这一份读取规则
-        # （审查 建-3）：页面显示的行就是参与轮巡的行。
-        _acc_rows = self._adult_account_rows(_saved_config)
-        _adult_cols = [
-            col([sw("adult_enabled", "成人整理")], md=3),
-            col([sw("adult_run_once", "立即整理一次")], md=3),
-            col([], md=6),
-            col([tf("adult_javdb_user", "JavDB 账号")], md=6),
-            col([tf("adult_javdb_password", "JavDB 密码",
-                    type_="password")], md=6),
+        patrol_action_items = [
+            {"title": "只删任务", "value": "torrent_only"},
+            {"title": "回收桶后删任务", "value": "recycle_files"},
         ]
-        for _i, (_u, _p) in enumerate(_acc_rows or [("", "")]):
-            _adult_cols.append(col(
-                [tf(f"adult_acc_user_{_i}", f"备用账号 {_i + 1}")], md=5))
-            _adult_cols.append(col(
-                [tf(f"adult_acc_pass_{_i}", "备用密码",
-                    type_="password")], md=5))
-            if _i < len(_acc_rows):
-                _adult_cols.append(col(
-                    [btn("删除", "/account_remove", {"index": _i})], md=2))
-        _adult_cols.append(col([btn("＋ 添加账号", "/account_add")], md=6))
 
         form = {"component": "VForm", "content": [
             # 基本：总开关、通知、试运行。
@@ -555,17 +501,11 @@ class UIMixin:
             row(col([sw("enabled", "启用插件")], md=3),
                 col([sw("notify", "消息通知")], md=3),
                 col([sw("dry_run", "试运行（只报告）")], md=3)),
-            # 目录：视频/音乐/成人三个目录从 MP「设定 - 目录」的
-            # 条目里下拉选择，一排三个（v0.9.80 起，v0.9.83 feng
-            # 指示三目录同排），不手填路径。
+            # 目录：插件管理 MP「设定 - 目录」里的全部条目作通用配对，
+            # 这里只指定哪一个条目是成人目录（成人联动删除的入口），
+            # 不手填路径。
             title("目录"),
             row(col([{"component": "VSelect",
-                      "props": {"model": "video_directory", "label": "视频目录",
-                                "items": dir_items}}], md=4),
-                col([{"component": "VSelect",
-                      "props": {"model": "music_directory", "label": "音乐目录",
-                                "items": dir_items}}], md=4),
-                col([{"component": "VSelect",
                       "props": {"model": "adult_directory", "label": "成人目录",
                                 "items": adult_dir_items}}], md=4)),
             # 删片联动与清死种：三个联动开关与联动等待同行。
@@ -574,76 +514,162 @@ class UIMixin:
                 col([sw("sweep_enabled", "清死种记录")], md=3),
                 col([sw("music_enabled", "音乐删歌联动")], md=3),
                 col([tf("delete_delay_minutes", "删片联动等待（分钟）")], md=3)),
-            # 成人整理：全部成人控件收进同一个 VRow（App 渲染器把每个
-            # VRow 各画一个面板，整组只能一行、扁平 VCol 自然换行）。
-            title("成人整理"),
-            row(*_adult_cols),
-            # 删除策略：只剩自动删除一个开关（v0.9.101 起待删批准
-            # 搬到简介页顶部的待删清单卡片，设置页不再填码）。
+            # 成人联动删除：只剩一个开关（App 渲染器把每个 VRow 各画
+            # 一个面板，整组只能一行）。刮削已全部清除，本插件只做
+            # 删片联动、不刮削不整理。
+            title("成人联动删除"),
+            row(col([sw("adult_enabled", "成人联动删除")], md=3)),
+            # 删除策略：自动删除与联动回收桶两个开关（v0.9.101 起
+            # 待删批准搬到简介页顶部的待删清单卡片，设置页不再填码）。
+            # 联动回收桶默认关：关时联动删除直接删文件、立即释放
+            # 空间，与既有行为一致；开时文件先移回收桶。
             title("删除策略"),
             row(col([sw("auto_delete", "自动删除")], md=3),
-                col([], md=9)),
+                col([sw("linkage_recycle_enabled",
+                        "联动删除走回收桶")], md=4)),
+            # 巡逻清理：开关按类别独立；部分缺失只报告、重复任务保留
+            # 人工处理，两个开关显示为禁用，避免误以为可自动清理。
+            title("巡逻清理"),
+            row(col([sw("patrol_auto_full_missing", "自动处理文件全缺失")], md=4),
+                col([sw("patrol_auto_unregistered", "自动处理站点未注册")], md=4),
+                col([sw("patrol_auto_dead_site", "自动处理站点域名失效")], md=4)),
+            row(col([sw("patrol_auto_partial_missing",
+                        "文件部分缺失（仅报告）", disabled=True)], md=4),
+                col([sw("patrol_auto_duplicate",
+                        "重复任务（需人工处理）", disabled=True)], md=4)),
+            title("默认处理方式"),
+            row(col([select("patrol_action_full_missing",
+                            "文件全缺失默认动作", patrol_action_items)], md=4),
+                col([select("patrol_action_partial_missing",
+                            "文件部分缺失默认动作", patrol_action_items)], md=4),
+                col([select("patrol_action_unregistered",
+                            "站点未注册默认动作", patrol_action_items)], md=4)),
+            row(col([select("patrol_action_dead_site",
+                            "站点域名失效默认动作", patrol_action_items)], md=4),
+                col([select("patrol_action_duplicate",
+                            "重复任务默认动作", patrol_action_items)], md=4)),
+            title("等待和回收桶"),
+            row(col([tf("patrol_wait_unregistered_days",
+                        "站点未注册等待（天）", type_="number")], md=4),
+                col([tf("patrol_wait_full_missing_days",
+                        "文件全缺失等待（天）", type_="number")], md=4),
+                col([tf("patrol_recycle_retention_days",
+                        "回收桶保留（天）", type_="number")], md=4)),
+            row(col([sw("patrol_orphan_scan_enabled",
+                        "扫描孤儿文件")], md=4),
+                col([tf("patrol_orphan_grace_minutes",
+                        "孤儿文件保护期（分钟）", type_="number")], md=4),
+                col([tf("patrol_orphan_max_candidates",
+                        "孤儿文件每轮上限", type_="number")], md=4)),
+            row(col([textarea("patrol_orphan_extra_roots",
+                              "额外扫描目录（每行一条）",
+                              "每行填一个目录的完整路径；不填则只扫描 "
+                              "MP 目录设置中的下载目录。")], md=6),
+                col([textarea("patrol_orphan_scan_excludes",
+                              "孤儿扫描排除清单（每行一条）",
+                              "每行一条：文件名、*.tmp 这类通配写法，"
+                              "或目录名；命中的文件不算孤儿。")], md=6)),
+            title("站点规则和保护标记"),
+            row(col([textarea("patrol_site_rules", "站点规则",
+                              "每行一条正则表达式，匹配 tracker 域名"
+                              "（例如 tracker.example.com）；行尾加 =天数"
+                              "可单独设置等待期；不带 =天数的行表示排除该站点。")], md=12)),
+            row(col([tf("patrol_extra_protected_tags", "额外保护标记",
+                        placeholder="用逗号分隔")], md=12)),
             # 备注栏沉底（v0.9.78 按 feng 指示结构化：一主题一条、
             # 带小标题，不再把几段话并成一堵墙）：info 讲规则，
             # warning 讲风险与隐私。
 
             alert("info", "联动等待",
-                  "在媒体库或下载目录删掉一个已配对的文件，另一处对应的文件"
-                  "要等满等待时间才删；等待期内把文件恢复，待办自动撤销；"
-                  "文件身份或状态核对不清时不会自动删。"),
+                  "①在媒体库或下载目录删掉一个已配对的文件，另一处对应的文件"
+                  "要等满等待时间才删。\n"
+                  "②等待期内把文件恢复，待办自动撤销。\n"
+                  "③文件身份或状态核对不清时不会自动删。"),
             alert("info", "联动的前提",
-                  "视频与音乐的联动删除依赖 MP 本身的整理配置：MP 先按目录设置"
-                  "把下载目录的文件整理进媒体库、形成配对，浣熊才有可联动的文件；"
-                  "MP 没配整理，联动不会生效，简介页状态行会提醒。"),
-            alert("info", "刮削方式与多账号轮巡",
-                  "插件拿账号密码直连 JavDB 官方接口（走 MP 的网络代理），"
-                  "中文标题、中文简介由插件自己去 javtxt 取，"
-                  "不用部署任何服务。可以填多个账号轮巡："
-                  "一部片子的查询固定用一个账号，下一部换下一个；"
-                  "请求间隔、每部间隔、连续失败冷却都按账号单独算，"
-                  "账号越多整体越快，单个账号的节奏不会变快。"
-                  "某个账号连续失败只冷却它自己，其余账号继续；"
-                  "JavDB 明确限流时全体暂停。同一账号在别处登录"
-                  "会把插件这边顶下线。"),
+                  "①全部 MP 目录条目的联动删除都依赖 MP 本身的整理配置。\n"
+                  "②MP 先按目录设置把下载目录的文件整理进媒体库、形成配对，"
+                  "浣熊才有可联动的文件。\n"
+                  "③MP 没配整理，联动不会生效，简介页状态行会提醒。"),
             alert("warning", "成人目录不要开 MP 刮削",
-                  "MP『设定 - 目录』里的『成人』条目，刮削开关必须保持关闭，"
-                  "整理方式保持手动整理：成人片的刮削由浣熊自己做"
-                  "（按番号查 JavDB 等来源、写好本地数据再入库），"
-                  "MP 自带刮削不认番号，开了会抢先乱刮、"
+                  "①MP『设定 - 目录』里的『成人』条目，刮削开关必须保持关闭，"
+                  "整理方式保持手动整理。\n"
+                  "②本插件只做删片联动、不刮削不整理：成人库里删片，"
+                  "下载目录的原件和种子记录同步清掉。\n"
+                  "③MP 自带刮削不认番号，开了会生成错误条目、"
                   "把没处理好的条目塞进媒体库。"),
-            alert("info", "字段填法",
-                  "主账号填 JavDB 账号和密码；备用账号一行一个，"
-                  "点『＋ 添加账号』往下加行（重新打开设置页后填写），"
-                  "每行右边有删除按钮。备用账号可以留空不用。"
-                  "轮巡顺序：主账号第一，备用账号按行往下。"),
-            alert("warning", "账号密码隐私（特别提醒）",
-                  "账号和密码明文保存在 MP 的插件配置里，"
-                  "能打开 MP 设置页或数据库的人都能看到，"
-                  "请不要用与其他服务相同的密码，建议用专门的小号。"),
             alert("warning", "删除策略",
-                  "自动删除开启时，到期的联动删除直接执行；关闭时先进待删清单，"
-                  "等你批准：打开插件简介页，顶部的待删清单卡片会逐条列出"
-                  "片名和大小，洗版换代条目按 MP 洗版优先级判定删哪一版"
-                  "（输家行标「将删除」），看清后点「一键删除」整批执行、"
-                  "或点「取消」整批不删。"
-                  "清单在打开页面后有增减的，旧页面上的批准不会生效，"
-                  "刷新页面重新查看即可。取消后，同类动作 30 天内不再重复进清单。"
-                  "试运行打开时，所有任务只报告不动手。"),
+                  "①自动删除开启时，到期的联动删除直接执行；关闭时先进待删清单，"
+                  "等你批准。\n"
+                  "②打开插件简介页，顶部的待删清单卡片逐条列出片名和大小，"
+                  "洗版换代条目按 MP 洗版优先级判定删哪一版（输家行标「将删除」），"
+                  "看清后点「一键删除」整批执行，或点「取消」整批不删。\n"
+                  "③清单在打开页面后有增减的，旧页面上的批准不会生效，"
+                  "刷新页面重新查看即可；取消后同类动作 30 天内不再重复进清单。\n"
+                  "④试运行开启时不会改动种子或文件，也不会执行待删事项；"
+                  "巡逻分类、等待时间和报告保存在插件账本中，重启后继续计时。\n"
+                  "⑤「联动删除走回收桶」默认关闭，关闭时联动删除直接删文件、"
+                  "立即释放空间；开启后文件先移入所在目录的回收桶，"
+                  "按「回收桶保留（天）」到期清理，空间到期才释放。"),
+            alert("info", "巡逻处理方式",
+                  "①每类自动处理开关默认关闭；文件部分缺失只报告、"
+                  "重复任务需人工判断，当前不能自动处理。\n"
+                  "②默认动作只能选「只删任务」或「回收桶后删任务」；"
+                  "永久删除不能设为默认，只能在人工确认时逐项选择。\n"
+                  "③发现共用文件时会保护文件，执行前会再次核对；"
+                  "已选动作会在待删计划中逐项显示。"),
+            alert("info", "站点规则",
+                  "①每行一条规则，用正则表达式匹配 tracker 域名，"
+                  "不按站点名称匹配；匹配不区分大小写，"
+                  "空行和以 # 开头的行忽略。\n"
+                  "②不带 =天数的规则表示排除该站点；"
+                  "行尾加 =天数可为该站点单独设置等待期。\n"
+                  "③规则无效时相关计划会停止处理，不会跳过规则，"
+                  "并提示出错行号。"),
+            alert("info", "保护标记",
+                  "①额外保护标记用逗号分隔，只能增加保护项，"
+                  "不能移除固定的「保种、辅种、勿删、keep（保留标记）」。\n"
+                  "②账号或站点密钥（passkey）有问题、暂停中的任务"
+                  "也始终受到保护，不会清理。"),
+            alert("info", "孤儿文件扫描",
+                  "①孤儿文件扫描默认关闭；打开总开关后，"
+                  "才扫描 MP 目录设置中的下载目录和你明确添加的扫描目录，"
+                  "单个种子的保存路径不会扩大扫描范围。\n"
+                  "②新文件默认保护 60 分钟；下载中的半成品文件、"
+                  "字幕和海报等旁挂文件不算孤儿，排除清单命中的文件也不算。\n"
+                  "③身份信息不完整或候选数量超过上限时整轮停止执行；"
+                  "孤儿文件进入待删计划后按计划中显示的已选动作处理，"
+                  "硬链接文件会保留。"),
         ]}
 
         defaults = {
             "enabled": False, "dry_run": True, "auto_delete": False, "notify": True,
+            "linkage_recycle_enabled": False,
             "sync_delete_enabled": True, "sweep_enabled": True,
             "delete_delay_minutes": 60,
-            "video_directory": "", "music_directory": "",
             "music_enabled": False,
             "adult_directory": "",
-            "adult_enabled": False, "adult_run_once": False,
-            "adult_javdb_user": "", "adult_javdb_password": "",
+            "adult_enabled": False,
+            "patrol_auto_full_missing": False,
+            "patrol_auto_partial_missing": False,
+            "patrol_auto_unregistered": False,
+            "patrol_auto_dead_site": False,
+            "patrol_auto_duplicate": False,
+            "patrol_action_full_missing": "torrent_only",
+            "patrol_action_partial_missing": "torrent_only",
+            "patrol_action_unregistered": "torrent_only",
+            "patrol_action_dead_site": "torrent_only",
+            "patrol_action_duplicate": "torrent_only",
+            "patrol_wait_unregistered_days": 2,
+            "patrol_wait_full_missing_days": 1,
+            "patrol_recycle_retention_days": 7,
+            "patrol_orphan_grace_minutes": 60,
+            "patrol_orphan_max_candidates": 1000,
+            "patrol_orphan_scan_enabled": False,
+            "patrol_orphan_extra_roots": "",
+            "patrol_orphan_scan_excludes": "",
+            "patrol_site_rules": "",
+            "patrol_extra_protected_tags": "",
         }
-        for _i, (_u, _p) in enumerate(_acc_rows):
-            defaults[f"adult_acc_user_{_i}"] = _u
-            defaults[f"adult_acc_pass_{_i}"] = _p
         # 平台契约：conf 必须是节点列表——配置弹窗按列表逐项渲染，
         # 返回单个 VForm 字典会被当成键值表遍历，弹窗正文一片空白。
         return [form], defaults
@@ -663,23 +689,6 @@ class UIMixin:
         except (OSError, ValueError):
             return False
 
-    @staticmethod
-    def _dir_has_files(path):
-        if not path:
-            return False
-        # 两个调用点（动态河与首页计数）问的都是同一件事：这个失败
-        # 条目在下载目录里是否还有东西。条目本身是单个文件时同样
-        # 算「有」——只认目录会让单文件条目的整理失败永远不被
-        # 计数、无声消失（审查 P1-6）。
-        if os.path.isfile(path):
-            return True
-        if not os.path.isdir(path):
-            return False
-        for _base, _dirs, files in os.walk(path):
-            if files:
-                return True
-        return False
-
     def _dir_has_video(self, path):
         for _base, _dirs, files in os.walk(path):
             for name in files:
@@ -689,8 +698,8 @@ class UIMixin:
 
     def _adult_library_count(self):
         """Adult headline number = what the library actually holds:
-        top-level entries containing at least one video file. The
-        adult_done ledger is cumulative history in mixed-era keys
+        top-level entries containing at least one video file.
+        Disk truth, not ledger history: a ledger is cumulative
         and never gets pruned, so it cannot be the headline."""
         root = getattr(self, "_adult_library_root", "") or ""
         if not root or not os.path.isdir(root):
@@ -723,16 +732,6 @@ class UIMixin:
         返回 (圆点色, 动作词, 详情, 时间文案) 列表，时间河在前、
         等待类在后，最多 7 行。"""
         timed, waiting = [], []
-        recent = sorted((r for r in (st.get("adult_recent") or []) if r.get("ts")),
-                        key=lambda r: r["ts"], reverse=True)
-        if recent:
-            r0 = recent[0]
-            timed.append((r0["ts"], "pink", "成人整理",
-                          r0.get("code") or r0.get("name", "")))
-            if len(recent) > 1:
-                r1 = recent[1]
-                timed.append((r1["ts"], "pink", "成人整理",
-                              f"{r1.get('code') or r1.get('name', '')} 等 {len(recent) - 1} 部"))
         for e in reversed(st.get("audit", [])):
             label = {"adult_delete": "成人删片", "music_delete": "删歌联动",
                      "approval_executed": "删片联动"}.get(e.get("action"))
@@ -750,20 +749,10 @@ class UIMixin:
         timed.sort(key=lambda x: x[0], reverse=True)
         rows = [(c, a, d, self._feed_when(ts, now_ts))
                 for ts, c, a, d in timed[:5]]
-        n_waiting = (len(st.get("pending_deletes", []))
-                     + len(st.get("music_pending", []))
-                     + len(st.get("adult_pending", [])))
+        n_waiting = len(st.get("operation_pending", []))
         if n_waiting:
             waiting.append(("amber", "待删除",
                             f"{n_waiting} 项已排队，时间到自动执行", "等待中"))
-        dl_root = getattr(self, "_adult_download_root", "") or ""
-        for name in st.get("adult_failed", {}):
-            if self._dir_has_files(os.path.join(dl_root, name)):
-                reason = st["adult_failed"][name]
-                if isinstance(reason, dict):
-                    reason = reason.get("reason", "")
-                waiting.append(("red", "没整理成", f"{name} · {reason}", "待重试"))
-                break
         tail = st.get("tail_cleanup_pending", [])
         if tail:
             waiting.append(("brown", "尾巴清理",
@@ -778,11 +767,17 @@ class UIMixin:
         st = self._state or {}
         album_map = getattr(self, "_music_album_map", {}) or {}
         base_map = getattr(self, "_music_base_map", {}) or {}
+        # 巡逻计划视图提前取一次：状态行与下面的待删计划、人工
+        # 复核入口共用同一份，避免状态行报「一切正常」而页面
+        # 下方却挂着待人工复核标记。
+        plan_view = self._patrol_plan_view() if hasattr(
+            self, "_patrol_plan_view") else {}
+        patrol_recovery_required = bool(
+            isinstance(plan_view, dict)
+            and plan_view.get("recovery_required"))
 
         n_pending = len(st.get("pending_approval", []))
-        n_waiting = (len(st.get("pending_deletes", []))
-                     + len(st.get("music_pending", []))
-                     + len(st.get("adult_pending", [])))
+        n_waiting = len(st.get("operation_pending", []))
         # 统计口径（feng 2026-11-29 定）：配对、音乐、成人一律以
         # 本地实际为准——账本里登记过不算数，磁盘上两边文件都
         # 还在的配对、库里实存的条目才算。
@@ -793,23 +788,17 @@ class UIMixin:
         # 读缓存。
         _counts = getattr(self, "_page_counts_cache", None)
         if _counts and now_ts - _counts[0] < 60:
-            _, n_links_live, n_albums_live, n_adult_lib, n_failed = _counts
+            _, n_links_live, n_albums_live, n_adult_lib = _counts
         else:
             n_links_live = sum(1 for p in st.get("links", {}).values()
                                if self._pair_on_disk(p, "dl", "lib"))
             n_albums_live = sum(1 for p in album_map.values()
                                 if self._pair_on_disk(p, "src", "view"))
             n_adult_lib = self._adult_library_count()
-            n_failed = sum(
-                1 for name in st.get("adult_failed", {})
-                if self._dir_has_files(os.path.join(
-                    getattr(self, "_adult_download_root", "") or "", name)))
             self._page_counts_cache = (
-                now_ts, n_links_live, n_albums_live, n_adult_lib, n_failed)
+                now_ts, n_links_live, n_albums_live, n_adult_lib)
 
         # ---- 第一行：状态一句话 ----
-        scrape_missing = (self._adult_enabled
-                          and not self._adult_scrape_configured())
         missing_kinds = self._linkage_missing_kinds(n_links_live,
                                                     n_albums_live)
         hero_note = ""
@@ -826,18 +815,18 @@ class UIMixin:
             hero_note = ("有目录路径校验没通过，相关功能已暂停；"
                          "去「设定 - 目录」核对所选目录是否还存在、"
                          "路径是否正确，再回设置页重新选一次")
+        elif patrol_recovery_required:
+            hero_tone, hero_title = "warn", "巡逻执行待人工复核"
+            hero_note = ("上次巡逻执行没有完整收尾；看下面的人工复核"
+                         "说明，核对无误后点「人工复核恢复」")
         elif n_pending:
             hero_tone, hero_title = "warn", f"有 {n_pending} 项等你批准"
-        elif n_failed:
-            hero_tone, hero_title = "warn", f"有 {n_failed} 部没整理成"
         elif missing_kinds:
             hero_tone = "warn"
             hero_title = f"{'、'.join(missing_kinds)}联动缺 MP 整理配置"
             hero_note = ("联动删除靠 MP 先按「目录」设置把下载目录的"
                          "文件整理进媒体库、形成配对，浣熊才有联动对象；"
                          "先去 MP 配好对应的整理目录，联动才会生效")
-        elif scrape_missing:
-            hero_tone, hero_title = "warn", "成人刮削还没配置"
         else:
             hero_tone, hero_title = "ok", "一切正常"
         sub_parts = []
@@ -921,9 +910,9 @@ class UIMixin:
 
         # ---- 第四块：它管什么（三行）----
         about_lines = [
-            ("删", "在飞牛里删片删歌，下载目录的原件和种子记录同步清掉，空间真腾出来"),
+            ("删", "在媒体库里删片删歌，下载目录的原件和种子记录同步清掉，空间真腾出来"),
             ("清", "文件已经没了的死种记录，先校验确认再清掉，不误删还在做种的"),
-            ("成", "成人内容按番号整理入库，海报、简介、演员一次刮齐"),
+            ("成", "成人库里删片，下载目录的原件和种子记录同步清掉"),
         ]
         about_nodes = [
             {"component": "div", "props": {"class": "raccoon-about__line"},
@@ -987,7 +976,7 @@ class UIMixin:
                     head.append({"component": "span",
                                  "props": {"class":
                                            "raccoon-approval__size"},
-                                 "text": f"{it['size'] / 1e9:.2f} GB"})
+                                 "text": self._gb_text(it['size'])})
                 content = [
                     {"component": "div",
                      "props": {"class": "raccoon-approval__itemhead"},
@@ -1108,7 +1097,7 @@ class UIMixin:
                     {"component": "div",
                      "props": {"class": "raccoon-approval__sub"},
                      "text": (f"文件 {view['files']} 个共 "
-                              f"{view['total_size'] / 1e9:.2f} GB · "
+                              f"{self._gb_text(view['total_size'])} · "
                               f"种子记录 {view['records']} 条 · "
                               "洗版换代条目已按 MP 洗版优先级逐维"
                               "判定：标「将删除」的一版会被删、标"
@@ -1134,6 +1123,271 @@ class UIMixin:
         blocks = [hero]
         if approval_block is not None:
             blocks.append(approval_block)
+        labels = self._PATROL_LABELS
+        patrol_report = self._patrol_public_report() if hasattr(
+            self, "_patrol_public_report") else {}
+        if isinstance(patrol_report, dict) and patrol_report.get("generated_at"):
+            counts = patrol_report.get("counts", {})
+            waiting_count = patrol_report.get("waiting", 0)
+            count_text = "、".join(f"{self._patrol_label(key)} {value} 项"
+                                   for key, value in counts.items()
+                                   if key != "waiting") or "没有分类异常"
+            if waiting_count:
+                count_text += f"；等待中 {waiting_count} 项"
+            patrol_content = [
+                {"component": "div",
+                 "props": {"class": "raccoon-patrol__title"},
+                 "text": ("巡逻分类 · 试运行" if patrol_report.get("mode") == "试运行"
+                          else "巡逻分类")},
+                {"component": "div", "props": {"class": "raccoon-patrol__meta"},
+                 "text": count_text},
+            ]
+            items = patrol_report.get("items", [])
+            if items:
+                for item in items[:self._PATROL_RENDER_LIMIT]:
+                    categories = [self._patrol_label(value)
+                                  for value in item.get("categories", [])]
+                    detail = "、".join(categories) or "未发现异常"
+                    due_values = [value for value in
+                                  item.get("waiting_until", {}).values()
+                                  if isinstance(value, (int, float))]
+                    if due_values:
+                        due = min(due_values)
+                        detail += f" · 等待至 {time.strftime('%m-%d %H:%M', time.localtime(due))}"
+                    patrol_content.append({
+                        "component": "div",
+                        "props": {"class": "raccoon-patrol__item"},
+                        "content": [
+                            {"component": "div",
+                             "text": f"{item.get('name') or '未知种子'} · {detail}"},
+                            {"component": "div",
+                             "props": {"class": "raccoon-patrol__meta"},
+                             "text": (f"需要的文件 {item.get('wanted_files', 0)} 个，"
+                                      f"存在 {item.get('present_files', 0)} 个，"
+                                      f"缺失 {item.get('missing_files', 0)} 个，"
+                                      f"大小不符 {item.get('size_mismatch_files', 0)} 个")},
+                        ]})
+                if len(items) > self._PATROL_RENDER_LIMIT:
+                    patrol_content.append({
+                        "component": "div",
+                        "props": {"class": "raccoon-patrol__meta"},
+                        "text": (f"共 {len(items)} 项，仅显示前 "
+                                 f"{self._PATROL_RENDER_LIMIT} 项")})
+            else:
+                patrol_content.append({"component": "div",
+                                       "props": {"class": "raccoon-patrol__item"},
+                                       "text": "本轮没有发现需要关注的种子"})
+            blocks.append({"component": "div",
+                           "props": {"class": "raccoon-patrol"},
+                           "content": patrol_content})
+        # 人工复核入口：只有存在未完成执行标记时才出现。按钮
+        # events 只在详情页接（配置表单渲染器不接 events，表单
+        # 保持纯字段）；点击走 api_patrol_recover_inflight 的
+        # confirm=True 人工确认通道，无标记时整块不渲染。
+        if patrol_recovery_required:
+            blocks.append({"component": "div",
+                           "props": {"class": "raccoon-patrol"},
+                           "content": [
+                {"component": "div",
+                 "props": {"class": "raccoon-patrol__title"},
+                 "text": "巡逻执行待人工复核"},
+                {"component": "div",
+                 "props": {"class": "raccoon-patrol__meta"},
+                 "text": ("上次巡逻执行没有完整收尾，相关文件和任务的"
+                          "状态需要你确认。清除标记前，巡逻执行和回收桶"
+                          "到期清理会暂停；请先核对下载器任务与回收桶"
+                          "文件，确认已经处理无误后，再点下面按钮清除"
+                          "恢复标记。")},
+                {"component": "div",
+                 "props": {"class": "raccoon-patrol__actions"},
+                 "content": [
+                     {"component": "VBtn",
+                      "props": {"color": "warning", "variant": "flat"},
+                      "text": "人工复核恢复",
+                      "events": {"click": {"api":
+                          f"plugin/{self.__class__.__name__}/relay_patrol_recover_inflight",
+                          "method": "post",
+                          "params": {"confirm": True}}}}]},
+            ]})
+        if isinstance(plan_view, dict) and (plan_view.get("items")
+                                             or plan_view.get("config_errors")
+                                             or (plan_view.get("orphan_summary", {}).get("empty_dir_count", 0))):
+            plan_content = [
+                {"component": "div", "props": {"class": "raccoon-patrol__title"},
+                 "text": ("巡逻计划预览 · 试运行" if plan_view.get("dry_run")
+                          else f"待删计划 · {len(plan_view.get('items', []))} 项")},
+            ]
+            if not plan_view.get("config_valid", True):
+                for error in plan_view.get("config_errors", []):
+                    line = error.get("line", 0)
+                    plan_content.append({"component": "div",
+                                         "props": {"class": "raccoon-patrol__item"},
+                                         "text": (f"站点规则第 {line} 行有误："
+                                                  f"{self._patrol_user_text(error.get('message') or '规则无效')}；"
+                                                  "本计划已停止处理")})
+            plan_warnings = plan_view.get("warnings", []) or []
+            for warning in plan_warnings[:self._PATROL_RENDER_LIMIT]:
+                plan_content.append({"component": "div",
+                                     "props": {"class": "raccoon-patrol__item"},
+                                     "text": (f"{warning.get('name', '巡逻项目')} · "
+                                              f"{self._patrol_user_text(warning.get('message') or '本项受到保护，未进入待删计划')}")})
+            if len(plan_warnings) > self._PATROL_RENDER_LIMIT:
+                plan_content.append({
+                    "component": "div",
+                    "props": {"class": "raccoon-patrol__meta"},
+                    "text": (f"保护提示共 {len(plan_warnings)} 条，"
+                             f"仅显示前 {self._PATROL_RENDER_LIMIT} 条")})
+            if plan_view.get("config_valid", True):
+                impact = plan_view.get("impact", {})
+                plan_content.append({
+                    "component": "div",
+                    "props": {"class": "raccoon-patrol__meta"},
+                    "text": (f"种子 {impact.get('torrent_count', 0)} 项 · "
+                             f"文件 {impact.get('file_count', 0)} 个 · "
+                             f"预计 {self._gb_text(impact.get('expected_bytes', 0))}")})
+                orphan_summary = plan_view.get("orphan_summary", {})
+                if orphan_summary:
+                    plan_content.append({"component": "div",
+                                         "props": {"class": "raccoon-patrol__meta"},
+                                         "text": (f"孤儿文件 {orphan_summary.get('candidate_count', 0)} 项 · "
+                                                  f"空目录 {orphan_summary.get('empty_dir_count', 0)} 个 · "
+                                                  f"扫描状态：{self._patrol_status_text(orphan_summary.get('status'))}")})
+                    if orphan_summary.get("report_only_count"):
+                        plan_content.append({
+                            "component": "div",
+                            "props": {"class": "raccoon-patrol__meta"},
+                            "text": ("下载中的半成品与字幕、海报等旁挂文件 "
+                                     f"{orphan_summary.get('report_only_count')} 项，"
+                                     "仅列出，不进入待删计划")})
+                    # Empty directories are plan items below (manual-only
+                    # delete_empty_dir); the summary only reports the count
+                    # so each candidate is shown exactly once.
+                action_labels = self._PATROL_ACTION_LABELS
+                plan_items = plan_view.get("items", []) or []
+
+                def _selected_action(item):
+                    # 数据侧提供 selected_action；缺失时回退到当前
+                    # 动作、再回退到系统默认动作显示。
+                    for key in ("selected_action", "action",
+                                "system_default_action"):
+                        value = item.get(key)
+                        if value in action_labels:
+                            return value
+                    return "torrent_only"
+
+                has_permanent = any(
+                    _selected_action(item) == "permanent_delete"
+                    for item in plan_items)
+                last_category = None
+                for item in plan_items[:self._PATROL_RENDER_LIMIT]:
+                    category = self._patrol_label(item.get("category"))
+                    if category != last_category:
+                        plan_content.append({"component": "div",
+                                             "props": {"class": "raccoon-patrol__meta"},
+                                             "text": f"分类：{category}"})
+                        last_category = category
+                    selected = _selected_action(item)
+                    default_action = item.get("system_default_action")
+                    if default_action not in action_labels:
+                        default_action = selected
+                    selected_text = action_labels[selected]
+                    if selected == "permanent_delete":
+                        selected_text += "（不可恢复）"
+                    text = (f"{item.get('name') or '未知种子'} · {category} · "
+                            f"{self._patrol_reason_text(item, selected)} · "
+                            f"已选：{selected_text} · "
+                            f"默认：{action_labels[default_action]} · "
+                            f"{self._gb_text(item.get('expected_bytes', 0))}")
+                    owner_names = item.get("owners") or []
+                    if owner_names:
+                        text += " · 共用任务：" + "、".join(owner_names)
+                    if item.get("warning"):
+                        text += " · " + self._patrol_user_text(
+                            item.get("warning"))
+                    item_content = [{"component": "div", "text": text}]
+                    if not plan_view.get("dry_run"):
+                        action_buttons = []
+                        for action in item.get("available_actions", []):
+                            action_name = action_labels.get(action)
+                            if not action_name:
+                                continue
+                            if action == "permanent_delete":
+                                action_name += "（不可恢复）"
+                            is_selected = action == selected
+                            props = {"variant": "flat" if is_selected
+                                     else "text"}
+                            if action == "permanent_delete":
+                                # 永久删除始终警告色；已选时实心强调。
+                                props["color"] = "error"
+                                if not is_selected:
+                                    props["variant"] = "outlined"
+                            elif is_selected:
+                                props["color"] = "primary"
+                            action_buttons.append({
+                                "component": "VBtn", "props": props,
+                                "text": action_name,
+                                "events": {"click": {"api":
+                                    f"plugin/{self.__class__.__name__}/relay_patrol_select_action",
+                                    "method": "post", "params": {
+                                        "item_id": item.get("id"), "action": action,
+                                        "confirmation": plan_view.get("confirmation")}}}})
+                        item_content.append({"component": "div",
+                                             "props": {"class": "raccoon-patrol__actions"},
+                                             "content": action_buttons})
+                    plan_content.append({"component": "div",
+                                         "props": {"class": "raccoon-patrol__item"},
+                                         "content": item_content})
+                if len(plan_items) > self._PATROL_RENDER_LIMIT:
+                    plan_content.append({
+                        "component": "div",
+                        "props": {"class": "raccoon-patrol__meta"},
+                        "text": (f"待删计划共 {len(plan_items)} 项，仅显示前 "
+                                 f"{self._PATROL_RENDER_LIMIT} 项；"
+                                 "其余项目按各自默认动作处理，"
+                                 "确认前请留意总数")})
+                if not plan_view.get("dry_run") and plan_items:
+                    # 二次确认：含永久删除时确认按钮文案与颜色
+                    # 明确区分，避免误点整批执行。
+                    confirm_text = ("确认执行计划（含永久删除，不可恢复）"
+                                    if has_permanent else "确认执行计划")
+                    plan_content.append({"component": "div",
+                                         "props": {"class": "raccoon-patrol__actions"},
+                                         "content": [
+                        {"component": "VBtn",
+                         "props": {"color": "error", "variant": "flat"},
+                         "text": confirm_text,
+                         "events": {"click": {"api":
+                             f"plugin/{self.__class__.__name__}/relay_patrol_approve",
+                             "method": "post", "params": {
+                                 "confirmation": plan_view.get("confirmation")}}}},
+                        {"component": "VBtn", "props": {"variant": "tonal"},
+                         "text": "取消计划",
+                         "events": {"click": {"api":
+                             f"plugin/{self.__class__.__name__}/relay_patrol_reject",
+                             "method": "post", "params": {
+                                 "confirmation": plan_view.get("confirmation")}}}},
+                    ]})
+            blocks.append({"component": "div",
+                           "props": {"class": "raccoon-patrol"},
+                           "content": plan_content})
+        history = plan_view.get("history", []) if isinstance(plan_view, dict) else []
+        if history:
+            action_labels = self._PATROL_ACTION_LABELS
+            history_content = [{"component": "div",
+                                "props": {"class": "raccoon-patrol__title"},
+                                "text": "巡逻处理历史"}]
+            for entry in reversed(history[-20:]):
+                when = entry.get("completed_at")
+                time_text = (time.strftime("%m-%d %H:%M", time.localtime(when))
+                             if isinstance(when, (int, float)) else "时间未知")
+                history_content.append({"component": "div",
+                                        "props": {"class": "raccoon-patrol__item"},
+                                        "text": (f"{entry.get('name') or '未知种子'} · "
+                                                 f"{action_labels.get(entry.get('action'), '处理完成')} · "
+                                                 f"{self._gb_text(entry.get('bytes', 0))} · {time_text}")})
+            blocks.append({"component": "div",
+                           "props": {"class": "raccoon-patrol"},
+                           "content": history_content})
         blocks += [nums,
                   {"component": "div", "props": {"class": "raccoon-feed-title"},
                    "text": "最近动态"},

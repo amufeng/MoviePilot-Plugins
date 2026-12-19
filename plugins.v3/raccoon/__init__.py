@@ -1,22 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-浣熊 Raccoon —— MoviePilot V3 插件
+浣熊联动清理 —— MoviePilot V3 插件
 
-架构（feng 定版 2026-11-23）：
+架构（feng 定版 2026-11-23，v0.9.123 刮削下线）：
 - 下载与做种留在 Download（原始文件名/结构不动，种子校验永远可过）
 - MP 核心以硬链接方式把文件整理进 MediaLib（飞牛索引 MediaLib，看片/删片都在那边）
 - 视频整理由 MP 自己做（识别、重命名、硬链接入库），本插件不重复；
-  本插件只补 MP 做不了的四件事（转种已于 v0.9.99 下线，交 IYUU
+  本插件只补 MP 做不了的两件事（转种已于 v0.9.99 下线，交 IYUU
   等成熟工具承担）：
   1) 双向删除同步：任一侧文件被删 -> 延迟后同步删除另一侧孪生文件；
-     库侧删除且整种文件已清 -> 连带删除 TR/qB 种子记录；删到订阅中的剧 -> 自动停订
+     库侧删除且整种文件已清 -> 连带删除 TR/qB 种子记录；删到订阅中的剧 -> 自动停订；
+     音乐删歌联动同理：专辑由 MP 整理，插件登记配对管删除同步；
+     成人库删片联动删除同理
   2) 死种清道夫：每日清理 TR/qB 中“数据不存在”的错误种子记录（先校验再清）
-  3) 音乐删歌联动：专辑由 MP 整理，插件登记配对管删除同步（基础库镜像只删镜像，永不动原件）
-  4) 成人整理：按番号归档 + JavDB 刮削（MP 不认成人内容）
-- 全部破坏性动作与下载器写操作受 dry_run 总闸控制：dry_run=True 时只做只读检查与报告，不改文件、不改订阅、不写下载器。
+- dry_run=True 时不执行下载器变更、文件变更、待删入队或删除；唯一允许的状态写入是独立的巡逻观察账本，用于保存分类、等待期与死站计时，其余插件状态仍由 StateStore 的 dry-run 闸门禁止写入。
 """
 import copy
 import os
+import re
 import threading
 import time
 import uuid
@@ -28,20 +29,12 @@ from app.schemas.types import MessageType, SystemConfigKey
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
-from .adult import ADULT_SUBTITLE_EXTS, ADULT_VIDEO_EXTS
-# JavDBError / JavDBNetworkError / JavDBOutcomeKind /
-# JavDBRateLimitError 是包的对外面（测试与外部经包命名空间取用），
-# 即使本文件内不直接引用也以冗余别名形式显式再导出
-# （评审 P2-2 清理时的例外）。
-from .javdb import (JavDBError as JavDBError,
-                    JavDBNetworkError as JavDBNetworkError,
-                    JavDBOutcomeKind as JavDBOutcomeKind,
-                    JavDBRateLimitError as JavDBRateLimitError)
 from .safety import SafetyError, is_within, parse_identity_key
 
 # 状态常量与提交协议已收口到 state_store.StateStore（评审
 # P2-1）；此处再导出，保持包级名称不变（测试经包命名空间取用）。
 from .state_store import (STATE_KEY as STATE_KEY,
+                          GRAPH_SHARD_KEY as GRAPH_SHARD_KEY,
                           SHARD_KEYS as SHARD_KEYS,
                           StateStore,
                           _CommitRetry as _CommitRetry,
@@ -51,24 +44,23 @@ from .state_store import (STATE_KEY as STATE_KEY,
                           _shard_key as _shard_key,
                           _track_value as _track_value)
 
-from .adult_cover_mixin import AdultCoverMixin
-from .adult_mixin import AdultMixin
-from .adult_scrape_mixin import AdultScrapeMixin
+from .adult_linkage_mixin import AdultLinkageMixin
 from .linkage_mixin import LinkageMixin
 from .music_mixin import MusicMixin
-from .transfer_mixin import TransferMixin
+from .sweep_mixin import SweepMixin
+from .patrol_mixin import PatrolMixin
+from .patrol_execution import PatrolExecutionMixin
 from .ui_mixin import UIMixin
-from .common import (MEDIA_EXTS as MEDIA_EXTS,
-                     PLOT_RETRY_DELAYS as PLOT_RETRY_DELAYS,
-                     _state_digest, _state_value_type_ok)
+from .common import (ADULT_VIDEO_EXTS as ADULT_VIDEO_EXTS,
+                     MEDIA_EXTS as MEDIA_EXTS,
+                     _state_digest, _state_guard, _state_value_type_ok)
 
 
-class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
-              AdultCoverMixin, MusicMixin, LinkageMixin, _PluginBase):
-    plugin_name = "浣熊"
-    plugin_desc = "删片删歌腾空间、清死种、成人刮削入库，一手包办。适配飞牛影视。"
+class Raccoon(UIMixin, PatrolExecutionMixin, PatrolMixin, SweepMixin, AdultLinkageMixin, MusicMixin, LinkageMixin, _PluginBase):
+    plugin_name = "浣熊联动清理"
+    plugin_desc = "删片联动清理原件与种子记录，巡逻判定死种与孤儿文件，待删清单确认后执行。"
     plugin_icon = "raccoon.png"
-    plugin_version = "0.9.120"
+    plugin_version = "0.9.125"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoon_"
@@ -82,32 +74,21 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     _notify_enabled = True
     _sync_delete_enabled = True
     _sweep_enabled = True
+    _linkage_recycle_enabled = False
     _delete_delay_minutes = 60
-    _video_directory_pick = ""
-    _music_directory_pick = ""
     _download_root = ""
     _library_root = ""
     _music_download_root = ""
     _music_library_root = ""
-    _music_base_root = ""
     _adult_download_root = ""
     _adult_library_root = ""
     _adult_enabled = False
-    _adult_run_once = False
-    _adult_javdb_user = ""
-    _adult_javdb_password = ""
-    _adult_javdb_accounts = []
-    _adult_clients = None
-    _adult_current_user = None
-    _adult_rr_cursor = 0
-    _adult_api_last_by = None
-    _adult_scrape_busy = False
     _adult_ready = False
-    _adult_org_busy = False
     _adult_det_busy = False
-    _adult_client = None
+    _adult_directory_pick = ""
+    _legacy_video_pair = None
+    _legacy_music_pair = None
     _ADULT_VIDEO_EXTS = ADULT_VIDEO_EXTS
-    _ADULT_SUBTITLE_EXTS = ADULT_SUBTITLE_EXTS
     _music_enabled = False
 
     # ---------------- 运行时 ----------------
@@ -155,35 +136,96 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             })
         return entries
 
-    def _mp_directory_roots(self):
-        """从 MP 的「设定 - 目录」解析视频/音乐目录。
-
-        用户在设置页「目录」组选了条目就用选的；没选走自动：
-        音乐取媒体类型为「音乐」的那条，视频取其余带下载/媒体
-        库路径的第一条。读不到时返回 {}，由 init_plugin 回退
-        到旧配置值。
-        """
+    def _directory_pairs(self):
+        """All MP directory entries, classified by kind: media_type
+        "音乐" -> music; the entry key picked as adult_directory ->
+        adult; everything else -> video. The adult pick is the only
+        way to mark an entry adult, since MP media_type does not
+        mark it. Returns a list of dicts (key/name/kind/
+        download_path/library_path). A custom directory the user
+        adds in MP shows up here automatically and is managed
+        under its kind."""
         entries = self._mp_directory_entries()
-        if not entries:
-            return {}
-        music_auto = None
-        video_auto = None
+        adult_pick = getattr(self, "_adult_directory_pick", "")
+        pairs = []
         for entry in entries:
-            if entry["media_type"] == "音乐":
-                music_auto = (entry["download_path"], entry["library_path"])
-            elif video_auto is None:
-                video_auto = (entry["download_path"], entry["library_path"])
+            if adult_pick and entry["key"] == adult_pick:
+                kind = "adult"
+            elif entry["media_type"] == "音乐":
+                kind = "music"
+            else:
+                kind = "video"
+            pairs.append({**entry, "kind": kind})
+        return pairs
 
-        out = {}
-        video = (self._resolve_directory_pick(
-            getattr(self, "_video_directory_pick", "")) or video_auto)
-        music = (self._resolve_directory_pick(
-            getattr(self, "_music_directory_pick", "")) or music_auto)
-        if video:
-            out["video"] = video
-        if music:
-            out["music"] = music
-        return out
+    def _video_pairs(self):
+        """Video-kind (download, library) pairs from every MP
+        directory entry. The legacy plugin config pair and the
+        instance roots are used ONLY when MP returns no directory
+        entries at all: if MP returns entries but none of them is
+        video, the answer is [] — stale legacy paths must not be
+        managed once MP has directories of its own."""
+        pairs = [(e["download_path"], e["library_path"])
+                 for e in self._directory_pairs() if e["kind"] == "video"]
+        if pairs:
+            return pairs
+        if self._mp_directory_entries():
+            return []
+        legacy = getattr(self, "_legacy_video_pair", None)
+        if legacy and legacy[0] and legacy[1]:
+            return [tuple(legacy)]
+        if getattr(self, "_download_root", "") and getattr(self, "_library_root", ""):
+            return [(self._download_root, self._library_root)]
+        return []
+
+    def _music_pairs(self):
+        """Music-kind pairs, same shape as _video_pairs; legacy
+        fallback is (music_download_root, music_library_root),
+        again only when MP returns no directory entries at all."""
+        pairs = [(e["download_path"], e["library_path"])
+                 for e in self._directory_pairs() if e["kind"] == "music"]
+        if pairs:
+            return pairs
+        if self._mp_directory_entries():
+            return []
+        legacy = getattr(self, "_legacy_music_pair", None)
+        if legacy and legacy[0] and legacy[1]:
+            return [tuple(legacy)]
+        if getattr(self, "_music_download_root", "") and getattr(self, "_music_library_root", ""):
+            return [(self._music_download_root, self._music_library_root)]
+        return []
+
+    def _adult_pair(self):
+        """The designated adult pair (or None): the MP entry picked
+        by adult_directory; the pick is the only way to mark an
+        entry adult, since MP media_type does not mark it."""
+        for e in self._directory_pairs():
+            if e["kind"] == "adult":
+                return (e["download_path"], e["library_path"])
+        return None
+
+    def _video_pair_for(self, lib, dl):
+        """The video pair a ledger entry belongs to (lib under the
+        pair's library root and dl under its download root); None
+        when the entry belongs to no current video pair (e.g. its
+        directories were removed from MP)."""
+        for download, library in self._video_pairs():
+            if (lib and dl and is_within(lib, library, include_root=False)
+                    and is_within(dl, download, include_root=False)):
+                return (download, library)
+        return None
+
+    def _music_pair_for(self, view, src):
+        """The music pair a ledger entry belongs to (view under the
+        pair's library root and src under its download root); None
+        when it belongs to no current music pair. MUSIC is just a
+        subdirectory of the download root, so no extra branch is
+        needed for it (MUSIC protection retired, UNIFY-DESIGN §M4-5)."""
+        for download, library in self._music_pairs():
+            if (view and src and is_within(view, library, include_root=False)
+                    and is_within(src, download, include_root=False)):
+                return (download, library)
+        return None
 
     def _resolve_directory_pick(self, pick):
         """Resolve a directory dropdown pick (an MP directory
@@ -200,64 +242,28 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         """Adult roots come only from the directory dropdown
         (v0.9.82, feng: the manual path inputs are removed):
         the picked MP directory entry's pair, or empty when
-        nothing is picked — adult organizing then stays off
+        nothing is picked — adult linkage deletion then stays off
         until a directory is chosen."""
         pair = self._resolve_directory_pick(
             str(config.get("adult_directory") or "").strip())
         return pair or ("", "")
 
     def _linkage_missing_kinds(self, n_links_live=0, n_albums_live=0):
-        """视频/音乐联动依赖 MP 本身的整理配置：MP 按「目录」设置把
+        """视频/音乐/成人联动依赖 MP 本身的整理配置：MP 按「目录」设置把
         下载目录的文件整理进媒体库、形成配对，联动才有对象。对应
         种类的整理目录没配、且账上还没有任何实存配对时判为缺配置，
         供简介页状态行提醒用户（feng 2026-11-30 指示）。"""
-        roots = self._mp_directory_roots()
         missing = []
-        if (self._sync_delete_enabled and "video" not in roots
+        if (self._sync_delete_enabled and not self._video_pairs()
                 and not n_links_live):
             missing.append("视频")
         if (getattr(self, "_music_enabled", False)
-                and "music" not in roots and not n_albums_live):
+                and not self._music_pairs() and not n_albums_live):
             missing.append("音乐")
+        if (getattr(self, "_adult_enabled", False)
+                and not self._adult_pair()):
+            missing.append("成人")
         return missing
-
-    @staticmethod
-    def _adult_account_rows(config):
-        """The stored extra-account rows, exactly as saved: one
-        (user, password) pair per row, blanks included. This is
-        the ONE row-reading rule (review jian-3): the rotation
-        pool builder and the settings form both read through it,
-        so what the page shows is always what rotates. A stored
-        list under adult_javdb_accounts takes precedence; flat
-        field pairs (adult_acc_user_<i> / adult_acc_pass_<i>,
-        i = 0, 1, 2, ...) are read until the first missing index."""
-        raw = config.get("adult_javdb_accounts")
-        if isinstance(raw, list):
-            return [(str(item.get("user") or ""),
-                     str(item.get("password") or ""))
-                    for item in raw if isinstance(item, dict)]
-        rows = []
-        index = 0
-        while index <= 50:
-            user = config.get(f"adult_acc_user_{index}")
-            if user is None:
-                break
-            rows.append((str(user),
-                         str(config.get(f"adult_acc_pass_{index}") or "")))
-            index += 1
-        return rows
-
-    @staticmethod
-    def _adult_accounts_from_config(config):
-        """Extra rotation accounts from the saved config: the
-        complete rows of _adult_account_rows (blank user or blank
-        password rows are page placeholders, not accounts)."""
-        accounts = []
-        for user, password in Raccoon._adult_account_rows(config):
-            user = user.strip()
-            if user and password:
-                accounts.append({"user": user, "password": password})
-        return accounts
 
     def init_plugin(self, config: dict = None):
         old_lock = getattr(self, "_state_lock", None)
@@ -269,8 +275,6 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         # 的懒建原本是 check-then-act，两个线程同轮首次触发可能
         # 各建一把、各持一把，「串行」落空。重初始化时沿用旧锁，
         # 与 _state_lock 同规矩。
-        self._adult_pass_lock = \
-            getattr(self, "_adult_pass_lock", None) or threading.RLock()
         self._music_pass_lock = \
             getattr(self, "_music_pass_lock", None) or threading.RLock()
         with self._state_lock:
@@ -279,11 +283,20 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             self._threads = set()
             self._thread_local = threading.local()
             self._tick_busy = False
+            self._patrol_state_loaded = False
+            self._patrol_state_value = None
+            self._patrol_state_persisted_digest = None
+            self._patrol_state_conflict = False
+            self._patrol_plan_state_loaded = False
+            self._patrol_plan_state_value = None
+            self._patrol_plan_state_persisted_digest = None
+            self._patrol_plan_state_conflict = False
+            self._patrol_cycle_lock = threading.Lock()
+            self._patrol_cycle_last_started = 0
             self._music_ready = False
             self._adult_ready = False
             self._music_det_busy = False
-            self._adult_org_busy = self._adult_det_busy = self._adult_scrape_busy = False
-            self._adult_client = None
+            self._adult_det_busy = False
 
             config = config or {}
             self._enabled = bool(config.get("enabled"))
@@ -292,51 +305,144 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             self._notify_enabled = bool(config.get("notify", True))
             self._sync_delete_enabled = bool(config.get("sync_delete_enabled", True))
             self._sweep_enabled = bool(config.get("sweep_enabled", True))
+            # 联动删除走回收桶默认关：关时保持删片即释放空间的
+            # 既有行为，用户显式开启后联动文件删除才先移回收桶。
+            self._linkage_recycle_enabled = bool(
+                config.get("linkage_recycle_enabled", False))
+            self._patrol_auto = {
+                "full_missing": bool(config.get("patrol_auto_full_missing", False)),
+                "unregistered": bool(config.get("patrol_auto_unregistered", False)),
+                "dead_site": bool(config.get("patrol_auto_dead_site", False)),
+                "partial_missing": False,
+                "duplicate": False,
+            }
+            self._patrol_action_defaults = {}
+            for _category in ("full_missing", "partial_missing", "unregistered",
+                              "dead_site", "duplicate"):
+                _action = str(config.get(f"patrol_action_{_category}") or "torrent_only")
+                self._patrol_action_defaults[_category] = (
+                    _action if _action in ("torrent_only", "recycle_files")
+                    else "torrent_only")
+            self._patrol_site_rules = str(config.get("patrol_site_rules") or "")
+            self._patrol_orphan_extra_roots = str(
+                config.get("patrol_orphan_extra_roots") or "")
+            # 孤儿扫描总开关默认关：打开前不遍历任何下载目录，
+            # 由用户确认扫描范围后再开启。排除清单每行一条，
+            # 供扫描时作为 ignore_patterns 传入。
+            self._patrol_orphan_scan_enabled = bool(
+                config.get("patrol_orphan_scan_enabled", False))
+            self._patrol_orphan_scan_excludes = str(
+                config.get("patrol_orphan_scan_excludes") or "")
+            try:
+                self._patrol_orphan_grace_minutes = min(
+                    10080, max(0, int(config.get("patrol_orphan_grace_minutes", 60))))
+            except (TypeError, ValueError):
+                self._patrol_orphan_grace_minutes = 60
+            try:
+                self._patrol_orphan_max_candidates = min(
+                    100000, max(1, int(config.get("patrol_orphan_max_candidates", 1000))))
+            except (TypeError, ValueError):
+                self._patrol_orphan_max_candidates = 1000
+            self._patrol_extra_protected_tags = str(
+                config.get("patrol_extra_protected_tags") or "")
+            try:
+                self._patrol_wait_unregistered_days = min(
+                    365, max(0, int(config.get("patrol_wait_unregistered_days", 2))))
+            except (TypeError, ValueError):
+                self._patrol_wait_unregistered_days = 2
+            try:
+                self._patrol_wait_full_missing_days = min(
+                    365, max(0, int(config.get("patrol_wait_full_missing_days", 1))))
+            except (TypeError, ValueError):
+                self._patrol_wait_full_missing_days = 1
+            try:
+                self._patrol_recycle_retention_days = min(
+                    365, max(1, int(config.get("patrol_recycle_retention_days", 7))))
+            except (TypeError, ValueError):
+                self._patrol_recycle_retention_days = 7
             try:
                 self._delete_delay_minutes = min(1440, max(1, int(config.get("delete_delay_minutes", 60))))
             except Exception:
                 self._delete_delay_minutes = 60
-            # 视频/音乐目录来自 MP「设定 - 目录」：设置页「目录」组
-            # 选了条目用选的，没选走自动匹配；MP 读不到时回退旧配置
-            # 值。音乐基础库固定为音乐下载目录下的 MUSIC 子目录。
-            self._video_directory_pick = str(config.get("video_directory") or "").strip()
-            self._music_directory_pick = str(config.get("music_directory") or "").strip()
-            mp_dirs = self._mp_directory_roots()
-            self._download_root, self._library_root = mp_dirs.get("video", (
+            # 一次性清理（v0.9.123 手术）：刮削下线，存量配置里
+            # 的 JavDB 账号/密码与刮削开关是看不见、改不掉的残留，
+            # 清掉并落盘；删除不改变任何行为（这些键已不再读取）。
+            # 旧账号键按现存键枚举（正则匹配全部 adult_acc_*_N），
+            # 不按序号顺序扫描：序号中间一旦缺号，顺序扫描会在缺
+            # 号处停下，后面序号的旧账号就永远清不掉。
+            _scrape_keys = ["video_directory", "music_directory",
+                            "adult_run_once", "adult_javdb_user",
+                            "adult_javdb_password", "adult_javdb_accounts",
+                            "adult_javdb_api_url", "adult_javdb_api_token"]
+            _acc_re = re.compile(r"^adult_acc_(?:user|pass)_\d+$")
+            _scrape_keys.extend(sorted(k for k in config if _acc_re.match(k)))
+            _present = [k for k in _scrape_keys if k in config]
+            if _present:
+                config = dict(config)
+                for key in _scrape_keys:
+                    config.pop(key, None)
+                _removed = "、".join(sorted(_present))
+                if hasattr(self, "update_config"):
+                    # 先落盘，落盘成功才记“已移除”；落盘失败必须
+                    # 看得见（警告 + 异常链），不能静默 pass，否则
+                    # 存储里的旧凭据还在，却以为已经清掉了。
+                    try:
+                        _persisted = self.update_config(config)
+                    except Exception:
+                        logger.warning(
+                            "浣熊 退役设置项落盘失败，旧凭据可能仍在存储中：%s",
+                            _removed, exc_info=True)
+                    else:
+                        if _persisted is False:
+                            logger.warning(
+                                "浣熊 退役设置项落盘被拒绝，旧凭据可能仍在存储中：%s",
+                                _removed)
+                        else:
+                            logger.info("浣熊 已移除退役设置项（刮削下线）：%s",
+                                        _removed)
+                else:
+                    # 测试 harness 的 FakePluginBase 没有
+                    # update_config：无持久化可做，跳过落盘。
+                    logger.info("浣熊 已移除退役设置项（刮削下线）：%s",
+                                _removed)
+            # 目录来自 MP「设定 - 目录」的全部条目，按通用目录对
+            # 管理：媒体类型「音乐」归音乐，adult_directory 选的
+            # 那条归成人，其余归视频；用户新增自定义目录自动纳入。
+            # MP 读不到时回退旧配置值。音乐基础库固定为每条音乐
+            # 下载目录下的 MUSIC 子目录。先把单对根目录清掉，免得
+            # _video_pairs/_music_pairs 的实例根回退捡到上一轮的
+            # 旧值。
+            self._legacy_video_pair = (
                 str(config.get("download_root") or "").strip(),
-                str(config.get("library_root") or "").strip()))
-            self._music_download_root, self._music_library_root = mp_dirs.get("music", (
+                str(config.get("library_root") or "").strip())
+            self._legacy_music_pair = (
                 str(config.get("music_download_root") or "").strip(),
-                str(config.get("music_library_root") or "").strip()))
-            self._music_base_root = (os.path.join(self._music_download_root, "MUSIC")
-                                     if self._music_download_root else "")
+                str(config.get("music_library_root") or "").strip())
+            if not (self._legacy_video_pair[0] and self._legacy_video_pair[1]):
+                self._legacy_video_pair = None
+            if not (self._legacy_music_pair[0] and self._legacy_music_pair[1]):
+                self._legacy_music_pair = None
+            self._adult_directory_pick = str(config.get("adult_directory") or "").strip()
+            self._download_root = self._library_root = ""
+            self._music_download_root = self._music_library_root = ""
+            video_pairs = self._video_pairs()
+            music_pairs = self._music_pairs()
+            self._download_root, self._library_root = video_pairs[0] if video_pairs else ("", "")
+            self._music_download_root, self._music_library_root = music_pairs[0] if music_pairs else ("", "")
             logger.info(
-                "浣熊 目录来源：%s；视频 %s → %s；音乐 %s → %s；音乐基础库 %s",
-                "MP 设定-目录" if mp_dirs else "插件旧配置（MP 目录未读到）",
-                self._download_root, self._library_root,
-                self._music_download_root, self._music_library_root,
-                self._music_base_root)
+                "浣熊 目录来源：%s；视频 %d 对（%s → %s）；音乐 %d 对（%s → %s）",
+                "MP 设定-目录" if self._mp_directory_entries() else "插件旧配置（MP 目录未读到）",
+                len(video_pairs), self._download_root, self._library_root,
+                len(music_pairs), self._music_download_root, self._music_library_root)
             self._music_enabled = bool(config.get("music_enabled", False))
             (self._adult_download_root,
              self._adult_library_root) = self._resolve_adult_roots(config)
             self._adult_enabled = bool(config.get("adult_enabled", False))
-            self._adult_run_once = bool(config.get("adult_run_once", False))
-            self._adult_javdb_user = str(config.get("adult_javdb_user") or "").strip()
-            self._adult_javdb_password = str(config.get("adult_javdb_password") or "")
-            self._adult_javdb_accounts = \
-                self._adult_accounts_from_config(config)
-            self._adult_clients = {}
-            self._adult_current_user = None
-            self._adult_rr_cursor = 0
-            self._adult_api_last_by = {}
-            self._adult_client = None
 
             self._path_root_errors = False
-            self._protected_music_root = ""
             try:
-                roots = [self._download_root, self._library_root,
-                         self._music_download_root, self._music_library_root,
-                         self._adult_download_root, self._adult_library_root]
+                roots = [path for pair in video_pairs + music_pairs for path in pair]
+                roots += [self._adult_download_root, self._adult_library_root]
                 roots = [os.path.realpath(os.path.abspath(os.path.expanduser(path)))
                          for path in roots if path]
                 overlap = any(a == b or is_within(a, b, include_root=False)
@@ -344,23 +450,22 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                               for index, a in enumerate(roots) for b in roots[index + 1:])
                 if overlap:
                     raise SafetyError("视频、音乐、成人配置根目录不能相互重叠")
-                raw_base = os.path.expanduser(self._music_base_root) if self._music_base_root else ""
-                raw_music = os.path.expanduser(self._music_download_root) if self._music_download_root else ""
-                if raw_base and (not os.path.isabs(raw_base) or not os.path.isabs(raw_music)):
-                    raise SafetyError("音乐基础库和音乐下载目录必须使用绝对路径")
-                if raw_base and os.path.normcase(os.path.realpath(raw_base)) != os.path.normcase(os.path.abspath(raw_base)):
-                    raise SafetyError("音乐基础库目录不能经过符号链接或路径别名")
-                base = os.path.realpath(os.path.abspath(raw_base)) if raw_base else ""
-                music_root = os.path.realpath(os.path.abspath(raw_music)) if raw_music else ""
-                if base:
-                    if not music_root or not is_within(base, music_root, include_root=False):
-                        raise SafetyError("音乐基础库必须位于音乐下载目录内且不能等于其根目录")
-                    self._protected_music_root = base
+                # MUSIC 目录不再单独校验：它是音乐下载目录下的普通
+                # 子目录（MUSIC 基础库保护已退役，见 UNIFY-DESIGN
+                # §M3-5）；目录对本身的校验在 _validated_pair 里做。
             except Exception as e:
                 self._path_root_errors = True
-                self._protected_music_root = ""
                 logger.error(f"浣熊 配置目录边界校验失败，暂停破坏性动作: {type(e).__name__}")
 
+            self._relationship_graph_cache = None
+            self._relationship_graph_loaded = False
+            self._relationship_graph_value = None
+            self._persisted_graph_version = None
+            self._graph_store_obj = None
+            self._detect_cursors = {}
+            self._lane_bootstrap_running = set()
+            self._lane_bootstrap_done = set()
+            self._lane_bootstrap_last_started = {}
             raw_state = None
             self._persisted_shard_digests = {}
             try:
@@ -388,24 +493,22 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 self._state["state_quarantine"] = {"original": copy.deepcopy(quarantine)}
                 self._state_conflict = True
             defaults = (
-                ("links", {}), ("pending_deletes", []),
+                ("links", {}), ("operation_pending", []), ("pending_approval", []),
                 ("sub_paused", []),
                 ("last_sweep", ""), ("hist_seen", []), ("pending_verify", {}),
                 ("verified_ok", {}), ("pending_verify_qb", {}), ("last_sweep_qb", ""),
-                ("pending_approval", []),
-                ("legacy_pending_review", []),
+                ("legacy_pending_review", []), ("retired_relationships", {}),
                 ("audit", []), ("last_approval_notify", 0), ("sweep_rejected", {}),
                 ("sweep_clean", {}),
-                ("music_pending", []), ("music_rejected", {}),
+                ("music_rejected", {}),
                 ("tail_cleanup_pending", {}), ("records_kept_audit_at", {}),
+                ("video_last_detect", 0),
                 ("music_last_detect", 0), ("music_album_map", {}), ("music_base_map", {}),
                 ("music_tree_fingerprint", ""), ("music_last_full_rebuild", 0),
                 ("video_tree_fingerprint", ""), ("video_last_full_rebuild", 0),
-                ("adult_done", {}), ("adult_failed", {}), ("adult_links", {}), ("adult_pending", []),
+                ("adult_links", {}),
                 ("adult_rejected", {}), ("adult_tail_cleanup_pending", {}),
-                ("adult_recent", []), ("adult_last_organize", 0),
-                ("adult_last_detect", 0), ("adult_scrape_failed", {}), ("adult_last_scrape", 0),
-                ("adult_scrape_global_retry_at", 0),
+                ("adult_last_detect", 0),
                 ("record_pending_review", []), ("inflight_actions", {}), ("state_version", 0),
             )
             for key, default in defaults:
@@ -446,7 +549,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             f"删片联动 {_onoff(self._sync_delete_enabled)}，"
             f"清死种 {_onoff(self._sweep_enabled)}，自动删除 {_onoff(self._auto_delete)}，"
             f"删除延迟 {self._delete_delay_minutes} 分钟，映射 {len(self._state.get('links', {}))} 条，"
-            f"音乐联动 {_onoff(self._music_enabled)}，成人整理 {_onoff(self._adult_enabled)}，"
+            f"音乐联动 {_onoff(self._music_enabled)}，成人联动删除 {_onoff(self._adult_enabled)}，"
             f"状态 {'冲突/只读安全模式' if self._state_conflict else '正常'}"
         )
         if self._state.get("legacy_pending_review"):
@@ -456,14 +559,21 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         if self._enabled and not self._dry_run:
             self._start_background(self._process_tail_cleanup_pending)
         jobs_allowed = self._enabled and not self._dry_run and not self._state_conflict
+        # Init bootstraps go through the lane wrapper so the
+        # done marker is recorded and tick does not respawn the
+        # same tree walk before the lane's first detect.
         if jobs_allowed and self._music_enabled:
-            self._start_background(self._music_bootstrap)
+            self._lane_bootstrap_running.add("music")
+            self._lane_bootstrap_last_started["music"] = time.time()
+            self._start_background(
+                self._lane_bootstrap_wrapper, "music",
+                lambda: self._music_bootstrap(), "_music_ready")
         if jobs_allowed and self._adult_enabled:
-            self._start_background(self._adult_bootstrap)
-        if jobs_allowed and self._adult_enabled and self._adult_run_once:
-            self._start_background(self._adult_job_entry)
-        if jobs_allowed and self._adult_enabled:
-            self._start_background(self._adult_scrape_job_entry)
+            self._lane_bootstrap_running.add("adult")
+            self._lane_bootstrap_last_started["adult"] = time.time()
+            self._start_background(
+                self._lane_bootstrap_wrapper, "adult",
+                self._adult_bootstrap, "_adult_ready")
 
     def _migrate_state(self, state):
         version = state.get("schema_version", 0)
@@ -471,31 +581,108 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             version = int(version)
         except (TypeError, ValueError):
             version = -1
-        target_version = 4
+        target_version = 5
         if version < 0 or version > target_version:
             raise SafetyError("状态版本无效或来自更高版本，不能降级迁移")
         state.pop("adult_api_token", None)
+        # 刮削下线（v0.9.123 手术）：刮削状态键一次性丢弃——
+        # 成人刮削与整理已全部移除，存量刮削账本（已刮削/失败/
+        # 最近记录/重试时间/AVE 识别）不再有任何读者，直接清掉，
+        # 不迁移、不复核。成人联动删除的账本键（adult_links、
+        # adult_pending、adult_rejected、adult_tail_cleanup_pending、
+        # adult_last_detect）一字不动。
+        for key in ("adult_done", "adult_failed", "adult_recent",
+                    "adult_last_organize", "adult_scrape_failed",
+                    "adult_last_scrape", "adult_scrape_global_retry_at",
+                    "adult_scrape_cooldowns", "adult_scrape_last_title_by",
+                    "adult_scrape_last_title_at", "adult_scrape_consec_by",
+                    "adult_scrape_consec_fail", "adult_ave_pro",
+                    "adult_api_hosts", "adult_api_host", "adult_api_host_ts"):
+            state.pop(key, None)
+        state.setdefault("operation_pending", [])
         review = state.get("legacy_pending_review")
         if not isinstance(review, list):
             review = []
             state["legacy_pending_review"] = review
-        # Any pre-target state gets its pending queues quarantined
-        # for manual review (migration-period conservatism). The old
-        # condition `version < 3 or version >= 3 and version <
-        # target_version` was just this, spelled redundantly
-        # (review 主-8).
-        if version < target_version:
+        # Schema 5 unifies only the executable pending queue. Older-than-v4
+        # queues remain quarantined; schema-4 queues are copied to the new
+        # rollback-interpretable format with their source preserved.
+        if version < 4:
             for key in ("pending_deletes", "pending_approval", "music_pending", "adult_pending"):
                 old = state.get(key, [])
                 if isinstance(old, list):
                     for item in old:
-                        if not isinstance(item, dict):
-                            review.append({"id": uuid.uuid4().hex, "kind": key,
-                                           "item": copy.deepcopy(item), "status": "needs_review"})
-                            continue
-                        review.append({"id": uuid.uuid4().hex, "kind": key,
-                                       "item": copy.deepcopy(item), "status": "needs_review"})
+                        quarantined = {"id": uuid.uuid4().hex, "kind": key,
+                                       "item": copy.deepcopy(item), "status": "needs_review"}
+                        if key == "pending_approval":
+                            quarantined["reconfirmation_required"] = True
+                            state["approval_reconfirm_required"] = True
+                        review.append(quarantined)
                 state[key] = []
+        elif version == 4:
+            operation_pending = state.get("operation_pending", [])
+            if not isinstance(operation_pending, list):
+                operation_pending = []
+            for key in ("pending_deletes", "music_pending", "adult_pending"):
+                old = state.get(key, [])
+                if not isinstance(old, list):
+                    review.append({"id": uuid.uuid4().hex,
+                                   "kind": "malformed_" + key,
+                                   "item": copy.deepcopy(old),
+                                   "status": "needs_review"})
+                    continue
+                for item in old:
+                    if not isinstance(item, dict):
+                        review.append({"id": uuid.uuid4().hex, "kind": key,
+                                       "item": copy.deepcopy(item),
+                                       "status": "needs_review"})
+                        continue
+                    migrated = copy.deepcopy(item)
+                    legacy_kind = migrated.get("kind")
+                    migrated.update({
+                        "operation_type": "delete-file",
+                        "source": key,
+                        "source_queue": key,
+                        "legacy_kind": legacy_kind,
+                        # Legacy-queue items never become directly
+                        # executable: they re-enter manual approval first,
+                        # even when auto-delete is on.
+                        "reconfirmation_required": True,
+                    })
+                    operation_pending.append(migrated)
+            state["operation_pending"] = operation_pending
+
+            approvals = state.get("pending_approval", [])
+            if isinstance(approvals, list):
+                for item in approvals:
+                    review.append({
+                        "id": uuid.uuid4().hex,
+                        "kind": "pending_approval",
+                        "item": copy.deepcopy(item),
+                        "status": "needs_review",
+                        "reconfirmation_required": True,
+                    })
+            elif approvals:
+                review.append({"id": uuid.uuid4().hex,
+                               "kind": "pending_approval",
+                               "item": copy.deepcopy(approvals),
+                               "status": "needs_review",
+                               "reconfirmation_required": True})
+
+        # Remove legacy queue names after either conservative quarantine or
+        # the schema-4 conversion. Their items are now readable by schema 5.
+        for key in ("pending_deletes", "music_pending", "adult_pending"):
+            state.pop(key, None)
+        if version < 5:
+            # Legacy approvals were quarantined above and require explicit
+            # reconfirmation. Schema-5 approvals are already canonical live
+            # state and must survive a restart unchanged.
+            state.pop("pending_approval", None)
+        if version == 4 and (state.get("legacy_pending_review")
+                             or any(isinstance(item, dict)
+                                    and item.get("reconfirmation_required")
+                                    for item in state.get("operation_pending", []))):
+            state["approval_reconfirm_required"] = True
 
         # 转种功能下线（v0.9.99，feng 拍板：转种交 IYUU 等成熟
         # 工具）：遗留转种状态一次性丢弃——存量待定转种直接放弃，
@@ -550,7 +737,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                         continue
                     retained[identity] = pair
                 state[key] = retained
-            state["schema_version"] = 4
+            state["schema_version"] = 5
 
         if isinstance(state.get("adult_tail_cleanup_pending"), dict):
             state.setdefault("tail_cleanup_pending", {})
@@ -575,7 +762,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                     review.append({"id": uuid.uuid4().hex, "kind": "interrupted_action",
                                    "item": copy.deepcopy(item), "status": "needs_review",
                                    "action_id": str(action_id)[:120]})
-            for key in ("pending_deletes", "adult_pending", "music_pending", "pending_approval"):
+            for key in ("operation_pending",):
                 queued = state.get(key, [])
                 if isinstance(queued, list):
                     state[key] = [p for p in queued if isinstance(p, dict)
@@ -583,6 +770,18 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             state["inflight_actions"] = {}
         elif not isinstance(inflight, dict):
             state["inflight_actions"] = {}
+        # Single judgment logic (feng, 2026-12-18): the execution-engine
+        # selector and all shadow-dual-run state are gone for good. Strip
+        # any residue from older state so nothing can resurrect them.
+        for key in ("linkage_execution_engine", "shadow_acceptance",
+                    "shadow_acceptance_version", "shadow_covered_lanes",
+                    "shadow_cycle_started_at", "shadow_lane_covered_at",
+                    "shadow_lane_started_at", "shadow_last_compare_at",
+                    "shadow_last_diff", "shadow_last_plan_digest",
+                    "shadow_last_status", "shadow_mismatch",
+                    "shadow_plan_mismatch", "shadow_required_lanes",
+                    "shadow_zero_cycle_complete", "shadow_zero_since"):
+            state.pop(key, None)
         state["schema_version"] = target_version
 
 
@@ -612,12 +811,10 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 and not self._state_conflict and not getattr(self, "_path_root_errors", False)
                 and self._enabled)
 
-    def _protected_roots(self):
-        base = getattr(self, "_protected_music_root", "") or getattr(self, "_music_base_root", "")
-        return [base] if base else []
-
-    def _delete_target_allowed(self, path):
-        return not any(is_within(path, root) for root in self._protected_roots())
+    # MUSIC 基础库保护已退役（feng 2026-12-08 定，UNIFY-DESIGN §M）：
+    # _protected_roots / _delete_target_allowed 已随保护一并删除，
+    # 不再有任何受保护根；safe_remove_file 的 protected_roots 参数
+    # 本身是通用机制，保留在 safety.py 里，调用点不再传它。
 
     def get_state(self) -> bool:
         return self._enabled
@@ -640,77 +837,33 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
              "summary": "审计流水（每个动作的依据与结果）"},
             {"path": "/relay_self_check", "endpoint": self.api_self_check, "methods": ["GET"],
              "summary": "自检（部署冒烟：版本、就绪状态、账本规模）"},
-            {"path": "/account_add", "endpoint": self.api_account_add, "methods": ["POST"],
-             "summary": "轮巡账号加一行（设置页加号按钮）"},
-            {"path": "/account_remove", "endpoint": self.api_account_remove, "methods": ["POST"],
-             "summary": "轮巡账号删一行（设置页删除按钮）"},
+            {"path": "/relay_patrol_report", "endpoint": self.api_patrol_report, "methods": ["GET"],
+             "summary": "查看巡逻分类报告"},
+            {"path": "/relay_patrol_pending", "endpoint": self.api_patrol_pending, "methods": ["GET"],
+             "summary": "查看巡逻待删计划"},
+            {"path": "/relay_patrol_select_action", "endpoint": self.api_patrol_select_action, "methods": ["POST"],
+             "summary": "选择巡逻项目动作"},
+            {"path": "/relay_patrol_approve", "endpoint": self.api_patrol_approve_plan, "methods": ["POST"],
+             "summary": "确认执行巡逻计划"},
+            {"path": "/relay_patrol_reject", "endpoint": self.api_patrol_reject_plan, "methods": ["POST"],
+             "summary": "取消巡逻待删计划"},
+            {"path": "/relay_patrol_orphans", "endpoint": self.api_patrol_orphans, "methods": ["GET"],
+             "summary": "查看孤儿文件与空目录扫描"},
+            {"path": "/relay_patrol_recover_inflight", "endpoint": self.api_patrol_recover_inflight, "methods": ["POST"],
+             "summary": "人工复核恢复巡逻执行标记"},
         ]
 
-    def _adult_rewrite_account_rows(self, config):
-        """Persist config after an account-row change and apply
-        it to the live instance: the pool is re-read from the
-        rows and every cached JavDB client is dropped, so the
-        next scrape rebuilds clients from the new account set."""
-        self.update_config(config)
-        self._adult_javdb_accounts = \
-            self._adult_accounts_from_config(config)
-        self._adult_clients = {}
-        self._adult_client = None
-        self._adult_current_user = None
+    # RT50（v0.9.122）：设置页的账号加/删按钮与对应接口已整体
+    # 删除。MP 的配置弹窗渲染器（FormRender）根本不接 events，
+    # 表单里的 VBtn 没有任何点击处理，按钮是死的；账号改走纯
+    # 表单字段（常备空白行，见 ui_mixin 的 get_form）。接口签名
+    # 纪律：MP 把端点函数直接注册成 FastAPI 路由，def
+    # api_x(self, **kwargs) 会被建成一个必填的 query 参数
+    # kwargs，页面与 REST 的正常调用一律 422——端点只许无参
+    # 或显式参数（带参的 POST 走 payload 字典，接页面按钮以
+    # JSON body 发来的 params）。
 
-    def _adult_store_account_rows(self, config, rows):
-        """Write rotation rows back as flat keys ONLY and persist
-        (review P1-4). _adult_account_rows prefers a stored
-        adult_javdb_accounts list over the flat keys, so a config
-        still carrying that legacy key (pre-v0.9.86 shape) made
-        the add/remove buttons write flat keys nobody ever read
-        back — the row change silently vanished. Normalizing
-        through _adult_account_rows on the way in and dropping
-        the legacy key on the way out keeps exactly one shape:
-        what the buttons write is what the pool reads."""
-        config.pop("adult_javdb_accounts", None)
-        index = 0
-        while f"adult_acc_user_{index}" in config:
-            if index >= len(rows):
-                config.pop(f"adult_acc_user_{index}", None)
-                config.pop(f"adult_acc_pass_{index}", None)
-            index += 1
-        for pos, (user, password) in enumerate(rows):
-            config[f"adult_acc_user_{pos}"] = user
-            config[f"adult_acc_pass_{pos}"] = password
-        self._adult_rewrite_account_rows(config)
-
-    def api_account_add(self, **kwargs):
-        """Settings-page ＋ button: append one blank extra-account
-        row to the saved config. The settings form renders one
-        row per adult_acc_user_<i> key, so the new row appears
-        when the settings page is reopened."""
-        config = dict(self.get_config() or {})
-        rows = list(self._adult_account_rows(config))
-        if len(rows) > 50:
-            return {"success": False, "message": "账号行数已达上限"}
-        rows.append(("", ""))
-        self._adult_store_account_rows(config, rows)
-        return {"success": True,
-                "message": "已添加一行空白账号，重新打开设置即可填写"}
-
-    def api_account_remove(self, **kwargs):
-        """Settings-page delete button for one extra-account row:
-        remove that row from the saved config and renumber the
-        rows after it."""
-        try:
-            index = int(kwargs.get("index"))
-        except (TypeError, ValueError):
-            return {"success": False, "message": "行号无效"}
-        config = dict(self.get_config() or {})
-        rows = list(self._adult_account_rows(config))
-        if index < 0 or index >= len(rows):
-            return {"success": False, "message": "行号超出范围"}
-        rows.pop(index)
-        self._adult_store_account_rows(config, rows)
-        return {"success": True, "message": "已删除该行账号"}
-
-    def api_self_check(self, **kwargs):
+    def api_self_check(self):
         """Read-only health report for post-deploy smoke checks
         (优化1, 2026-11-30): version, protection state, subsystem
         readiness and ledger sizes, plus a plain-language problem
@@ -728,7 +881,7 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             problems.append("音乐联动未就绪")
         if getattr(self, "_adult_enabled", False) \
                 and not getattr(self, "_adult_ready", False):
-            problems.append("成人整理未就绪")
+            problems.append("成人联动删除未就绪")
         return {"success": True, "data": {
             "version": self.plugin_version,
             "enabled": bool(getattr(self, "_enabled", False)),
@@ -739,13 +892,11 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             "shard_tracking": self._shard_tracking_report(),
             "music_ready": bool(getattr(self, "_music_ready", False)),
             "adult_ready": bool(getattr(self, "_adult_ready", False)),
-            "scrape_configured": bool(self._adult_scrape_configured()),
             "counts": {
                 "links": len(state.get("links", {})),
                 "music_album": len(state.get("music_album_map", {})),
                 "music_base": len(state.get("music_base_map", {})),
                 "adult_links": len(state.get("adult_links", {})),
-                "adult_done": len(state.get("adult_done", {})),
             },
             "healthy": not problems,
             "problems": problems,
@@ -822,7 +973,27 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     def _commit_state_snapshot(self, allow_migration=False):
         return self._state_store().commit_snapshot(allow_migration)
 
+    # 通知拼接上限：逐项拼接的长清单只发前若干行并注明总数，
+    # 完整内容在插件详情页查看，避免一条通知刷屏。
+    _NOTIFY_MAX_LINES = 20
+    _NOTIFY_MAX_CHARS = 2000
+
+    @classmethod
+    def _notify_text(cls, text):
+        text = str(text or "")
+        lines = text.splitlines()
+        if (len(lines) <= cls._NOTIFY_MAX_LINES
+                and len(text) <= cls._NOTIFY_MAX_CHARS):
+            return text
+        kept = lines[:cls._NOTIFY_MAX_LINES]
+        body = "\n".join(kept)
+        if len(body) > cls._NOTIFY_MAX_CHARS:
+            body = body[:cls._NOTIFY_MAX_CHARS].rstrip()
+        return (f"{body}\n（共 {len(lines)} 行，其余已省略，"
+                "请打开插件详情查看完整内容）")
+
     def _notify(self, title: str, text: str):
+        text = self._notify_text(text)
         logger.info(f"浣熊通知 [{title}] {text}")
         if not self._notify_enabled:
             return
@@ -851,44 +1022,123 @@ class Raccoon(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     # 巡检主循环（每 2 分钟）
     # ============================================================
     # tick 本身不再整段持有状态锁（第三方审查 重-1）：它调用的
-    # 短作业各自带 @_serialized_state，长 pass（刮削/整理/音乐
-    # 重建）改走各自的子系统 pass 锁，状态只在 _save_state 的
-    # 提交瞬间短暂持锁。
+    # 短作业各自带 @_serialized_state，长 pass（音乐重建）改走
+    # 各自的子系统 pass 锁，状态只在 _save_state 的提交瞬间短暂持锁。
+    # Detect slice budget per tick: collection yields after this
+    # many seconds and resumes from its cursor next tick, so no
+    # lane can monopolize the 2-minute cycle (or starve patrol,
+    # due operations and the sweep, which now run first).
+    _DETECT_BUDGET_SECONDS = 20
+    # Minimum spacing between bootstrap tree walks per lane:
+    # a lane whose bootstrap finished but whose detect has
+    # not run yet must never respawn the walk every tick.
+    _LANE_BOOTSTRAP_MIN_INTERVAL_SECONDS = 300
+
+    def _lane_bootstrap_wrapper(self, lane, target, ready_attr):
+        try:
+            target()
+        except Exception:
+            logger.error("浣熊 %s 联动启动失败", lane, exc_info=True)
+        finally:
+            running = getattr(self, "_lane_bootstrap_running", None)
+            if running is not None:
+                running.discard(lane)
+            if getattr(self, ready_attr, False):
+                done = getattr(self, "_lane_bootstrap_done", None)
+                if done is not None:
+                    done.add(lane)
+            else:
+                # Bootstrap failed: stamp the lane so the retry
+                # waits a full interval instead of respawning a
+                # tree walk every tick.
+                with _state_guard(self):
+                    self._state[lane + "_last_detect"] = time.time()
+
     def tick(self):
         if not self._enabled or self._stopping or self._tick_busy:
             return
         self._tick_busy = True
         try:
+            # Patrol first: it runs on its own thread and must
+            # never wait behind linkage detection again.
+            self._schedule_patrol_if_due()
             self._refresh_links_from_history()
-            if self._sync_delete_enabled:
-                self._detect_deletions()
-                self._execute_pending_deletes()
+            # Due operations, approvals, tail cleanup and the
+            # daily sweep run before detection: none of them may
+            # be starved by a long detect pass.
+            self._run_shared_due_operations()
             if self._auto_delete:
                 # 自动处理（v0.9.108）：待批准清单里积压的条
                 # 目由自动流程接管办掉，只在办完后发简洁汇总。
                 self._auto_execute_approvals()
+            if self._state.get("torrent_membership_pending"):
+                self._retry_torrent_membership_pending()
             self._process_tail_cleanup_pending()
             if self._sweep_enabled:
                 self._check_pending_verify()
                 self._sweep_dead()
                 self._check_pending_verify_qb()
                 self._sweep_dead_qb()
-            if self._music_enabled and self._music_ready:
-                _now = time.time()
-                if _now - float(self._state.get("music_last_detect", 0)) >= 900:
-                    self._start_background(self._music_detect)
-                self._music_execute_pendings()
-            if self._adult_enabled and self._adult_ready:
-                _now = time.time()
-                if _now - float(self._state.get("adult_last_organize", 0)) >= 600:
-                    self._start_background(self._adult_organize_pass)
-                if _now - float(self._state.get("adult_last_detect", 0)) >= 900:
-                    self._start_background(self._adult_detect)
-                self._adult_execute_pendings()
-                if _now - float(self._state.get("adult_last_scrape", 0)) >= 900:
-                    self._start_background(self._adult_scrape_pass)
+            now = time.time()
+            cursors = getattr(self, "_detect_cursors", None)
+            if cursors is None:
+                cursors = self._detect_cursors = {}
+            running = getattr(self, "_lane_bootstrap_running", None)
+            if running is None:
+                running = self._lane_bootstrap_running = set()
+            done = getattr(self, "_lane_bootstrap_done", None)
+            if done is None:
+                done = self._lane_bootstrap_done = set()
+            bootstrap_started = getattr(
+                self, "_lane_bootstrap_last_started", None)
+            if bootstrap_started is None:
+                bootstrap_started = self._lane_bootstrap_last_started = {}
+            lanes = set()
+            if self._sync_delete_enabled and (
+                    "video" in cursors
+                    or now - float(self._state.get("video_last_detect", 0) or 0) >= 120):
+                lanes.add("video")
+            for lane, enabled_flag, ready_attr, bootstrap in (
+                    ("music", self._music_enabled, "_music_ready",
+                     lambda: self._music_bootstrap(save=False)),
+                    ("adult", self._adult_enabled, "_adult_ready",
+                     self._adult_bootstrap)):
+                if not enabled_flag:
+                    continue
+                if lane in cursors:
+                    lanes.add(lane)
+                    continue
+                if now - float(self._state.get(lane + "_last_detect", 0) or 0) < 900:
+                    continue
+                if lane in done and getattr(self, ready_attr, False):
+                    lanes.add(lane)
+                elif lane not in running and now - float(
+                        bootstrap_started.get(lane, 0) or 0) \
+                        >= self._LANE_BOOTSTRAP_MIN_INTERVAL_SECONDS:
+                    # Tree walks (music rebuild, adult scan) run in
+                    # the background; detection for the lane starts
+                    # on a later tick once bootstrap reports ready.
+                    running.add(lane)
+                    bootstrap_started[lane] = now
+                    self._start_background(
+                        self._lane_bootstrap_wrapper, lane, bootstrap,
+                        ready_attr)
+            if lanes:
+                self._detect_shared_operations(
+                    lanes=lanes,
+                    budget_seconds=self._DETECT_BUDGET_SECONDS)
+                # Clear the bootstrap-done marker only for lanes
+                # whose detect actually ran this tick and finished
+                # (no cursor left).  The former sweep discarded
+                # every lane not in cursors, so an unrelated
+                # lane's detect erased a just-finished bootstrap
+                # marker before that lane was ever scheduled —
+                # adult detect starved while its bootstrap tree
+                # walk respawned every tick.
+                for lane in lanes:
+                    if lane not in cursors:
+                        done.discard(lane)
         except Exception as e:
             logger.error(f"浣熊 巡检异常: {e}", exc_info=True)
         finally:
             self._tick_busy = False
-

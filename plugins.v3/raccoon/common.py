@@ -2,7 +2,7 @@
 """Shared module-level helpers for the Raccoon plugin package.
 
 Split out of __init__.py (v0.9.69) so the subsystem mixins
-(ui_mixin / transfer_mixin / adult_mixin / music_mixin) and the
+(ui_mixin / sweep_mixin / adult_linkage_mixin / music_mixin) and the
 plugin core can all import the same constants, the state
 serializer and the logger without circular imports. Pure code
 motion — no behavior lives here beyond what these helpers always
@@ -16,21 +16,60 @@ from functools import wraps
 
 from app.sdk.logging import logger  # noqa: F401  (re-exported)
 
-# 缺简介重试阶梯（借鉴 AVHelper 的完整度分档）：JavDB 元数据先落地、
-# javtxt 还没收录该番号时，按这个间隔回头补简介，五档走完仍没有
-# 就不再重试。约 24 天总跨度，覆盖新片上架后 javtxt 的收录延迟。
-PLOT_RETRY_DELAYS = (6 * 3600, 24 * 3600, 72 * 3600, 7 * 86400, 14 * 86400)
-# A number no source indexes gets a local fallback record (title and
-# actor parsed from the file name, nothing invented) so 飞牛 always
-# has local data and never scrapes online behind our back. The
-# fallback is re-checked against JavDB on this interval; a later
-# real listing replaces it wholesale.
-FALLBACK_RETRY_SECONDS = 30 * 86400
-# Sentinel for _adult_apply_scrape's prefetched outcome (the organize
-# gate resolves the scrape before linking and hands the outcome over,
-# so the entry is never scraped twice nor left bare).
-_PREFETCH_UNSET = object()
 MEDIA_EXTS = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".iso", ".rmvb", ".flv", ".webm"}
+
+# 成人侧视频口径 = 通用媒体口径 + .mpeg/.mpg（原 adult.py:26-30，
+# 刮削清除时搬来此处；只供成人联动删除侧与 ui_mixin._dir_has_video
+# 判定目录里有没有视频，本身不是刮削逻辑）。
+ADULT_VIDEO_EXTS = frozenset(MEDIA_EXTS | {".mpeg", ".mpg"})
+
+
+def register_fingerprint(entry, st):
+    """Backfill a ledger entry's size/mtime fingerprint from a stat
+    result, filling ONLY what is missing. Missing means the key is
+    absent or its value is None; ``fp_size == 0`` and
+    ``fp_mtime == 0`` are legal values (an empty file / epoch
+    mtime) and are never treated as missing or overwritten.
+    An existing fingerprint is never overwritten: overwriting
+    would wash away the evidence that the file was replaced by a
+    new generation, and the delete gate could no longer tell an
+    inode reuse apart. Returns True when anything was filled.
+
+    Backfill-only: a site that registers a genuinely NEW path
+    (a new observation, e.g. _register_tree_links rewriting an
+    entry whose paths changed) must NOT route through here — it
+    writes a fresh fingerprint from the new stat instead."""
+    changed = False
+    if entry.get("fp_size") is None:
+        entry["fp_size"] = st.st_size
+        changed = True
+    if entry.get("fp_mtime") is None:
+        entry["fp_mtime"] = int(st.st_mtime)
+        changed = True
+    return changed
+
+
+class _GateFailedType:
+    """Falsy sentinel for the second failure path of the delete
+    executors (UNIFY-DESIGN §(c) failure table): the delete gate
+    failed, i.e. the facts changed, so the item must NOT be
+    retried. It is falsy on purpose — ``bool(DELETE_GATE_FAILED)
+    is False`` — so existing ``assertFalse`` / ``bool(success)``
+    call sites (approval batch counting, direct executor calls)
+    keep treating it as "not executed", while
+    ``_run_due_pendings`` can tell it apart from a transient
+    failure (plain ``False``, retry in 5 minutes) by identity."""
+
+    __slots__ = ()
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return "DELETE_GATE_FAILED"
+
+
+DELETE_GATE_FAILED = _GateFailedType()
 
 
 def _serialized_state(method):

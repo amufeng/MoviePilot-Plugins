@@ -21,8 +21,10 @@ import copy
 import time
 
 from .common import _state_digest, logger
+from .linkage_kernel import _validate_graph_container
 
 STATE_KEY = "raccoon_state_v2"
+GRAPH_SHARD_KEY = "raccoon_state_v2_relationship_graph"
 
 
 class _CommitRetry(Exception):
@@ -338,6 +340,80 @@ class StateStore:
 
     def __init__(self, owner):
         self._owner = owner
+
+    def get_graph_extension(self):
+        """Load the durable relationship graph once and return the
+        live in-memory object (no detached copy: at production
+        scale the graph is tens of MB and every deepcopy/serialize
+        round-trip costs seconds; the plugin owns this object and
+        mutates it incrementally). Returns None when no graph row
+        exists yet. A read failure or a corrupt row freezes the
+        plugin into read-only conflict mode, exactly as before."""
+        owner = self._owner
+        if getattr(owner, "_relationship_graph_loaded", False):
+            return getattr(owner, "_relationship_graph_value", None)
+        try:
+            value = owner.get_data(GRAPH_SHARD_KEY)
+        except Exception as exc:
+            owner._state_conflict = True
+            logger.error("浣熊 读取关系图状态失败，暂停破坏性操作: %s", exc)
+            raise
+        owner._relationship_graph_loaded = True
+        if value is None:
+            owner._relationship_graph_value = None
+            owner._persisted_graph_version = None
+            return None
+        if not isinstance(value, dict):
+            owner._state_conflict = True
+            raise ValueError("relationship graph row must be a mapping")
+        try:
+            _validate_graph_container(value)
+        except Exception:
+            owner._state_conflict = True
+            logger.error("浣熊 关系图状态损坏，暂停破坏性操作", exc_info=True)
+            raise
+        owner._relationship_graph_value = value
+        owner._persisted_graph_version = value.get("graph_version", 0)
+        return value
+
+    def save_graph_extension(self, graph):
+        """Persist the relationship graph with a version counter.
+
+        The external-modification guard is the monotonic
+        ``graph_version`` inside the container, not a full
+        canonical-JSON digest: digesting (and re-reading) a
+        tens-of-MB graph on every save was one of the costs that
+        made a single tick run for hours. The plugin is the sole
+        writer of this row; the main-state digest guard still
+        catches a second live instance, and a graph-only external
+        edit is overwritten by the in-memory graph on the next
+        structural persist — it can lose history, never create an
+        unsafe deletion (the delete gate re-verifies ledger and
+        disk facts). Callers persist only on structural change,
+        so steady-state ticks do no graph I/O at all."""
+        _validate_graph_container(graph)
+        owner = self._owner
+        if getattr(owner, "_dry_run", False):
+            return True
+        lock = getattr(owner, "_state_lock", None)
+        if lock is None or owner._state_conflict:
+            return False
+        with lock:
+            try:
+                version = int(graph.get("graph_version", 0) or 0) + 1
+            except (TypeError, ValueError):
+                version = 1
+            graph["graph_version"] = version
+            try:
+                owner.save_data(GRAPH_SHARD_KEY, graph)
+            except Exception as exc:
+                owner._state_conflict = True
+                logger.error("浣熊 保存关系图状态失败，暂停破坏性操作: %s", exc)
+                return False
+            owner._persisted_graph_version = version
+            owner._relationship_graph_value = graph
+            owner._relationship_graph_loaded = True
+        return True
 
     def merge_shards(self, raw):
         """Load helper for the sharded layout: fold the ledger rows
