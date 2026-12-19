@@ -20,6 +20,18 @@ or for Emby, never a merged set for the two at once):
   deployment mounts the library at the same path the plugin
   sees (RT51: the path-rewriting setting is retired — there is
   no separate-path mode).
+- ``ugreen``: 绿联影视 (UGOS Pro). With the library's local-info
+  and same-name-NFO priority switches on, it reads the
+  video-named ``<stem>.nfo``, the folder-level ``poster.jpg``
+  and a folder-level background. The official docs disagree on
+  the background name between firmware versions (``fanart.jpg``
+  for movies, ``background.jpg`` listed for series), so both
+  names are written as hard links to the same jacket. The
+  Feiniu same-name jacket ``<stem>.jpg`` is NOT written: UGREEN
+  treats a same-name image as a cover candidate, so the
+  landscape jacket would take the poster slot. No ``movie.nfo``
+  / ``folder.jpg`` / ``backdrop.jpg`` either — those are Emby
+  names the UGREEN docs never mention.
 
 A stored ``both`` value (written by installs from the dual-mode
 era) normalizes to ``feiniu``: the deployment that mode served
@@ -30,7 +42,8 @@ are unit-testable without touching a library.
 """
 PROFILE_FEINIU = "feiniu"
 PROFILE_EMBY = "emby"
-PROFILES = (PROFILE_FEINIU, PROFILE_EMBY)
+PROFILE_UGREEN = "ugreen"
+PROFILES = (PROFILE_FEINIU, PROFILE_EMBY, PROFILE_UGREEN)
 
 
 def normalize_profile(value):

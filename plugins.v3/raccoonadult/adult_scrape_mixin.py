@@ -15,13 +15,15 @@ import shutil
 import time
 from pathlib import Path
 from .adult import (adult_category_of, adult_code_conflict,
-                    adult_code_rule, adult_folder_name,
-                    atomic_write_bytes, creator_signature_of,
+                    adult_code_rule, atomic_write_bytes,
+                    creator_signature_of,
                     episode_assignments, fallback_meta_from_name,
-                    parse_cd_stem, parse_episode_stem,
-                    residue_search_token, serialize_episode_nfo,
+                    hybrid_bare_code, parse_cd_stem,
+                    parse_episode_stem, residue_search_token,
+                    returned_code_acceptable, serialize_episode_nfo,
                     serialize_nfo, serialize_tvshow_nfo,
-                    western_fallback_meta, western_identity_name,
+                    unknown_meta_from_name, western_fallback_meta,
+                    western_identity_name,
                     western_parse_name, western_performer_candidates,
                     western_site_hint)
 from .common import (FALLBACK_RETRY_SECONDS, PLOT_RETRY_DELAYS,
@@ -349,7 +351,19 @@ class AdultScrapeMixin:
         return client
 
     def _adult_scrape(self, code):
-        """Lookup a JavDB number; return metadata, None only for valid not-found."""
+        """Lookup a JavDB number; return metadata, None only for valid not-found.
+
+        A numeric-led amateur code (300MAAN-114) whose full form
+        DEFINITELY misses earns one retry on the bare form
+        (MAAN-114): JavDB often catalogues these labels without
+        the maker digit segment (NAS isolation test 2026-12-18 —
+        the full form missed on JavDB and TPDB alike and the
+        title fell back posterless). A hit on the full form
+        never retries; an error or cooldown raises before any
+        retry, so the unresolved discipline is unchanged; the
+        retry is a normal query through the same per-account
+        gate. The conclusion's identity stays the entry's full
+        code — only the query spelling changes."""
         client = self._adult_direct_client()
         if client is None:
             with _state_guard(self):
@@ -357,32 +371,47 @@ class AdultScrapeMixin:
                 self._state.pop("adult_scrape_global_retry_at", None)
             return None
         user = getattr(self, "_adult_current_user", None)
-        self._adult_api_gate(user)
-        # A legacy bearer token must never survive credential removal or a new login.
-        with _state_guard(self):
-            self._state.pop("adult_api_token", None)
-        # 令牌复用 javdb.py 的指纹缓存（第三方审查 重-2）：不再每部
-        # 片强制清缓存重登——那是最像异常客户端的流量形状；令牌
-        # 失效由指纹变化与 AuthError 时的强制重登处理。
-        result = client.search(code)
-        # 搜索回来的设备/主机戳是一组相关写，一次锁内写完
-        # （审查 P0-1）；搜索本身在锁外。
-        with _state_guard(self):
-            uuids = self._state.setdefault("adult_device_uuids", {})
-            if user:
-                uuids[user] = client.device_uuid
-            hosts = self._state.setdefault("adult_api_hosts", {})
-            if user:
-                hosts[user] = [client._cached_host, client._cached_host_at]
-            if user and user == str(getattr(self, "_adult_javdb_user", "") or ""):
-                # The primary account keeps the legacy single-account
-                # state keys, so older state readers stay valid.
-                self._state["adult_device_uuid"] = client.device_uuid
-                self._state["adult_api_host"] = client._cached_host
-                self._state["adult_api_host_ts"] = client._cached_host_at
-            self._state.pop("adult_api_token", None)
-        self._save_state()
-        return result.metadata if result.kind is JavDBOutcomeKind.FOUND else None
+        bare = hybrid_bare_code(code)
+        queries = [code, bare] if bare else [code]
+        for query in queries:
+            self._adult_api_gate(user)
+            # A legacy bearer token must never survive credential removal or a new login.
+            with _state_guard(self):
+                self._state.pop("adult_api_token", None)
+            # 令牌复用 javdb.py 的指纹缓存（第三方审查 重-2）：不再每部
+            # 片强制清缓存重登——那是最像异常客户端的流量形状；令牌
+            # 失效由指纹变化与 AuthError 时的强制重登处理。
+            result = client.search(query)
+            # 搜索回来的设备/主机戳是一组相关写，一次锁内写完
+            # （审查 P0-1）；搜索本身在锁外。
+            with _state_guard(self):
+                uuids = self._state.setdefault("adult_device_uuids", {})
+                if user:
+                    uuids[user] = client.device_uuid
+                hosts = self._state.setdefault("adult_api_hosts", {})
+                if user:
+                    hosts[user] = [client._cached_host, client._cached_host_at]
+                if user and user == str(getattr(self, "_adult_javdb_user", "") or ""):
+                    # The primary account keeps the legacy single-account
+                    # state keys, so older state readers stay valid.
+                    self._state["adult_device_uuid"] = client.device_uuid
+                    self._state["adult_api_host"] = client._cached_host
+                    self._state["adult_api_host_ts"] = client._cached_host_at
+                self._state.pop("adult_api_token", None)
+            self._save_state()
+            if result.kind is not JavDBOutcomeKind.FOUND:
+                continue
+            meta = result.metadata
+            returned = meta.get("code") or meta.get("number")
+            if returned_code_acceptable(returned, code):
+                return meta
+            # The record names a different number — another
+            # title's metadata must never conclude this entry;
+            # it counts as a miss for this query spelling.
+            logger.warning(
+                f"浣熊 JavDB 返回番号与查询不一致 {query}: "
+                f"{returned}，按未命中处理")
+        return None
 
     # --- ThePornDB backup source (2026-12-02 plan) ---
     # ONE backup source, consulted only where JavDB cannot
@@ -429,16 +458,30 @@ class AdultScrapeMixin:
         client = self._adult_tpdb_client()
         if client is None:
             return None
-        self._adult_api_gate()
-        try:
-            outcome = client.lookup_jav(code)
-        except TpdbAuthError:
+        # Same numeric-led spelling split as the JavDB line
+        # (see _adult_scrape): a definite miss on the full form
+        # earns one bare-form retry through the same gate; an
+        # error raises before any retry.
+        bare = hybrid_bare_code(code)
+        queries = [code, bare] if bare else [code]
+        for query in queries:
+            self._adult_api_gate()
+            try:
+                outcome = client.lookup_jav(query)
+            except TpdbAuthError:
+                logger.warning(
+                    "浣熊 ThePornDB 令牌被拒绝，备用源按未启用处理"
+                    "（请检查设置页的 ThePornDB 令牌）")
+                return None
+            if outcome.kind is not TpdbOutcomeKind.FOUND:
+                continue
+            meta = outcome.metadata
+            returned = meta.get("code") or meta.get("number")
+            if returned_code_acceptable(returned, code):
+                return meta
             logger.warning(
-                "浣熊 ThePornDB 令牌被拒绝，备用源按未启用处理"
-                "（请检查设置页的 ThePornDB 令牌）")
-            return None
-        if outcome.kind is TpdbOutcomeKind.FOUND:
-            return outcome.metadata
+                f"浣熊 ThePornDB 返回番号与查询不一致 {query}: "
+                f"{returned}，按未命中处理")
         return None
 
     def _adult_tpdb_scene(self, name):
@@ -1145,12 +1188,32 @@ class AdultScrapeMixin:
         file the seed itself supplied under one of these names
         is a registered pairing whose path must never be
         silently repointed at another inode."""
+        from .mediaprofile import PROFILE_UGREEN
         folder = os.path.basename(os.path.normpath(lib_dir))
         portrait = os.path.join(lib_dir, folder + "-poster.jpg")
         jacket = os.path.join(lib_dir, folder + ".jpg")
-        for target_name, source in (("poster.jpg", portrait),
-                                    ("folder.jpg", portrait),
-                                    ("backdrop.jpg", jacket)):
+        if getattr(self, "_media_profile", "feiniu") \
+                == PROFILE_UGREEN:
+            # UGREEN series art: poster.jpg plus both background
+            # aliases (the docs name fanart.jpg for movies and
+            # background.jpg for series). The jacket source may
+            # still sit under an Emby name after a profile switch.
+            jacket_source = next(
+                (candidate for candidate in (
+                    jacket,
+                    os.path.join(lib_dir, "backdrop.jpg"),
+                    os.path.join(lib_dir, folder + "-fanart.jpg"),
+                    os.path.join(lib_dir, "fanart.jpg"),
+                    os.path.join(lib_dir, "background.jpg"))
+                 if os.path.lexists(candidate)), jacket)
+            targets = (("poster.jpg", portrait),
+                       ("fanart.jpg", jacket_source),
+                       ("background.jpg", jacket_source))
+        else:
+            targets = (("poster.jpg", portrait),
+                       ("folder.jpg", portrait),
+                       ("backdrop.jpg", jacket))
+        for target_name, source in targets:
             if not os.path.lexists(source):
                 continue
             target = os.path.join(lib_dir, target_name)
@@ -1272,7 +1335,7 @@ class AdultScrapeMixin:
                 time.time() + FALLBACK_RETRY_SECONDS
             self._audit(
                 "adult_residue_miss", name,
-                f"残差 JavDB 查询（{token}）无定论，裸整理加阶梯复查")
+                f"残差 JavDB 查询（{token}）无定论，30 天后复查")
             return None
         self._audit(
             "adult_residue_hit", name,
@@ -1300,6 +1363,14 @@ class AdultScrapeMixin:
             f"品类 {self._adult_category(name, code)}，"
             f"番号 {code or '无'}，"
             f"提取规则 {adult_code_rule(name) or '无'}")
+        if prefetched is not _PREFETCH_UNSET and prefetched \
+                and prefetched[0] == "unknown":
+            # The organize gate concluded this landing as an
+            # unknown-category filename fallback (classify on);
+            # resources land here, before the deferred video
+            # links, exactly like every other conclusion.
+            return self._adult_apply_unknown(
+                name, stems_override, prefetched[1])
         current_dir = None
         conflict = adult_code_conflict(name) if code else None
         if conflict:
@@ -1347,20 +1418,71 @@ class AdultScrapeMixin:
             # where the entry already sits. A miss has already
             # stamped its ladder backoff inside the lookup;
             # the entry stays bare.
+            fallback_key = \
+                self._adult_filename_fallback_key(name, entry)
+            if fallback_key != "domestic" \
+                    and self._adult_classify_key(
+                        name, None) == "domestic":
+                # Keyword-domestic, not yet landed (an organize
+                # redo left the record bare): the gate owns
+                # first landing, and domestic routing never
+                # spends a JavDB residue query on it. Classify
+                # on lands the filename fallback here; off
+                # leaves it out, exactly as the gate would.
+                if self._adult_classify_on():
+                    return self._adult_apply_unknown(
+                        name, stems_override,
+                        {"category": "domestic"})
+                return "skip"
+            if fallback_key == "domestic":
+                # Keyword-domestic fallback recheck: no code
+                # exists for Javrate to look up and domestic
+                # routing never spends a JavDB query, so the
+                # recheck only refreshes the 30-day stamp. A
+                # category-table change that re-judges the
+                # entry moves its folder through the classify
+                # migration; the record stays filename-grade
+                # until a coded conclusion can claim it.
+                entry["fallback_retry_at"] = \
+                    time.time() + FALLBACK_RETRY_SECONDS
+                self._audit(
+                    "adult_keyword_domestic_recheck", name,
+                    "国产关键词复查仍无番号结论，保留文件名"
+                    "兜底，30 天后复查")
+                return "fallback"
+            unknown_fallback = fallback_key == "other"
             residue = self._adult_residue_conclusion(name)
             if residue is None:
+                if unknown_fallback:
+                    # Still unknown at recheck: refresh the
+                    # 30-day stamp so the entry is not re-asked
+                    # every pass. A residue miss already stamped
+                    # residue_retry_at inside the lookup; align
+                    # the fallback stamp with it. Source errors
+                    # raise out of the lookup and never reach
+                    # here — unresolved is not a miss.
+                    stamp = time.time() + FALLBACK_RETRY_SECONDS
+                    entry["fallback_retry_at"] = stamp
+                    if residue_search_token(name):
+                        entry["residue_retry_at"] = stamp
+                    self._audit(
+                        "adult_unknown_recheck", name,
+                        "未知类复查仍无结论，保留文件名兜底，"
+                        "30 天后复查")
+                    return "fallback"
                 return "skip"
             code, residue_meta = residue
             entry = self._state.setdefault(
                 "adult_done", {}).setdefault(name, entry)
             entry["code"] = code
-            # 残差采纳的条目现占原名文件夹：资源先写进那里
-            # （当前 stem），落盘完成后再改名到番号身份——
-            # 改名把刚写好的同名文件一并带到新 stem（RT16）。
+            # 残差采纳的条目若已占原名文件夹（平铺或品类层
+            # 内），资源先写进那里（当前 stem），落盘完成后再
+            # 改名到番号身份——改名把刚写好的同名文件一并带到
+            # 新 stem（RT16）。还没落盘的新条目直接写期望目录，
+            # 与整理计划的落点一致。
             current_dir = self._adult_current_lib_dir(
-                name, code, os.path.join(
-                    self._adult_library_root,
-                    adult_folder_name(name, None)))
+                name, code,
+                self._adult_expected_lib_dir(name, code))
             prefetched = ("meta", residue_meta)
         if current_dir is None:
             # 资源先行、改名在后（RT16）：结论的资源先写进条目
@@ -1371,8 +1493,8 @@ class AdultScrapeMixin:
             # 结论本就落在当前文件夹。已按番号整理的条目改名
             # 算出的是空计划、原地不动。
             current_dir = self._adult_current_lib_dir(
-                name, code, os.path.join(
-                    self._adult_library_root, code))
+                name, code,
+                self._adult_expected_lib_dir(name, code))
         if prefetched is _PREFETCH_UNSET:
             meta = self._adult_scrape_routed(name, code)
         elif prefetched[0] == "miss":
@@ -1453,9 +1575,9 @@ class AdultScrapeMixin:
                 existing_source=old_source)
             if getattr(self, "_last_cover_detail", None):
                 meta["poster_detail"] = self._last_cover_detail
-            # 飞牛配置下清掉旧存档封面 folder.jpg；emby 配置
-            # 下 folder.jpg 是 Emby 的文件夹级封面（硬链接），保留。
-            if getattr(self, "_media_profile", "feiniu") == "feiniu":
+            # 飞牛/绿联配置下清掉旧存档封面 folder.jpg；emby
+            # 配置下 folder.jpg 是 Emby 的文件夹级封面（硬链接），保留。
+            if getattr(self, "_media_profile", "feiniu") != "emby":
                 legacy = os.path.join(lib_dir, "folder.jpg")
                 if os.path.lexists(legacy):
                     try:
@@ -1485,6 +1607,7 @@ class AdultScrapeMixin:
         entry.pop("meta_missing_until", None)
         entry.pop("meta_fallback", None)
         entry.pop("fallback_retry_at", None)
+        entry.pop("residue_retry_at", None)
         entry["meta"] = {key: meta.get(key) for key in
                           ("title", "original_title", "date", "actors", "tags",
                            "maker", "series", "score", "cover",
@@ -1592,8 +1715,8 @@ class AdultScrapeMixin:
         ave = self._adult_ave_meta(code)
         if not ave:
             return None
-        lib_dir = lib_dir_override or os.path.join(
-            self._adult_library_root, code)
+        lib_dir = lib_dir_override or self._adult_current_lib_dir(
+            name, code, self._adult_expected_lib_dir(name, code))
         try:
             validate_path(lib_dir, self._adult_library_root,
                           include_root=False)
@@ -1660,8 +1783,8 @@ class AdultScrapeMixin:
         if not code:
             return "skip"
         fb = fallback_meta_from_name(name, code)
-        lib_dir = lib_dir_override or os.path.join(
-            self._adult_library_root, code)
+        lib_dir = lib_dir_override or self._adult_current_lib_dir(
+            name, code, self._adult_expected_lib_dir(name, code))
         try:
             validate_path(lib_dir, self._adult_library_root, include_root=False)
         except (SafetyError, MetadataError, OSError) as exc:
@@ -1880,9 +2003,9 @@ class AdultScrapeMixin:
         # 对齐只在配对账本指向别的文件夹时才动手（feng
         # 2026-12-04：以最新名称为准，同一规则）。
         lib_dir = self._adult_current_lib_dir(
-            name, None, os.path.join(
-                self._adult_library_root,
-                adult_folder_name(name, None)))
+            name, None,
+            self._adult_expected_lib_dir(
+                name, None, source="myfans"))
         try:
             validate_path(lib_dir, self._adult_library_root,
                           include_root=False)
@@ -1899,11 +2022,13 @@ class AdultScrapeMixin:
             # record for the first such title carries the name
             # alone — the NFO actor gets no thumb.
             self._adult_write_metadata(lib_dir, stems, meta, name, {})
-        lib_dir = self._adult_rename_to_identity(name, None, lib_dir)
+        lib_dir = self._adult_rename_to_identity(
+            name, None, lib_dir, source="myfans")
         self._adult_reconcile_delivered(name, lib_dir, stems)
         entry.pop("meta_missing_until", None)
         entry.pop("meta_fallback", None)
         entry.pop("fallback_retry_at", None)
+        entry.pop("residue_retry_at", None)
         entry.pop("creator_retry_at", None)
         entry["meta"] = {
             key: meta.get(key) for key in (
@@ -1979,10 +2104,10 @@ class AdultScrapeMixin:
         # 重刮时资源仍先落现文件夹，随后改名对齐到最新标
         # 题（feng 2026-12-04：以最新名称为准，同一规则）。
         lib_dir = self._adult_current_lib_dir(
-            name, None, os.path.join(
-                self._adult_library_root,
-                adult_folder_name(
-                    name, None, identity or plan_identity)))
+            name, None,
+            self._adult_expected_lib_dir(
+                name, None, identity or plan_identity,
+                source=(meta.get("source") if meta else None)))
         try:
             validate_path(lib_dir, self._adult_library_root,
                           include_root=False)
@@ -2038,11 +2163,13 @@ class AdultScrapeMixin:
             self._adult_write_metadata(lib_dir, stems, meta, name, thumbs)
         lib_dir = self._adult_rename_to_identity(
             name, None, lib_dir,
-            identity=landing_identity(meta.get("title")))
+            identity=landing_identity(meta.get("title")),
+            source=meta.get("source"))
         self._adult_reconcile_delivered(name, lib_dir, stems)
         entry.pop("meta_missing_until", None)
         entry.pop("meta_fallback", None)
         entry.pop("fallback_retry_at", None)
+        entry.pop("residue_retry_at", None)
         entry["meta"] = {key: meta.get(key) for key in
                           ("title", "original_title", "date", "actors",
                            "tags", "maker", "series", "score", "cover",
@@ -2113,6 +2240,105 @@ class AdultScrapeMixin:
                     f"欧美无数据源，本地兜底：{fb['title'][:60]}")
         return "fallback"
 
+    def _adult_filename_fallback_key(self, name, entry):
+        """The category key one ledger record landed under as a
+        code-less filename fallback — "other" （未知） or
+        "domestic" (maker-keyword) — or None when the record
+        is not such a fallback (feng 2026-12-18). The scrape
+        pass rechecks these on the fallback cadence: a
+        category-table or prefix change, a western/creator
+        shape becoming claimable, or a residue token JavDB now
+        indexes upgrades the record wholesale; still unclaimed
+        only refreshes the stamp."""
+        if not isinstance(entry, dict) or entry.get("code"):
+            return None
+        meta = entry.get("meta") or {}
+        if not entry.get("meta_fallback") \
+                or meta.get("source") != "filename":
+            return None
+        key = self._adult_classify_key(name, None)
+        return key if key in ("other", "domestic") else None
+
+    def _adult_apply_unknown(self, name, stems_override=None,
+                             prefetched=None):
+        """Land the filename fallback for an unknown-category
+        or keyword-domestic entry (feng 2026-12-18): title
+        from the cleaned file
+        name, poster from a face-checked frame grab, NFO in
+        the filename namespace keyed by the entry name — the
+        western fallback's identifier convention. Frame
+        failure lands poster-less and never blocks. The record
+        keeps the fallback stamps, so the 30-day recheck can
+        upgrade it when a source or a category row claims the
+        entry later."""
+        if not self._side_effects_allowed():
+            return "blocked"
+        done = self._state.setdefault("adult_done", {})
+        entry = done.setdefault(name, {})
+        if isinstance(prefetched, dict) and prefetched.get("meta"):
+            meta = dict(prefetched["meta"])
+            identity = prefetched.get("identity")
+        else:
+            meta = unknown_meta_from_name(name)
+            identity = None
+        identity = identity or western_identity_name(
+            meta.get("title")) or western_identity_name(name) \
+            or name
+        lib_dir = self._adult_current_lib_dir(
+            name, None,
+            self._adult_expected_lib_dir(
+                name, None, identity, source="filename"))
+        try:
+            validate_path(lib_dir, self._adult_library_root,
+                          include_root=False)
+        except (SafetyError, MetadataError, OSError) as exc:
+            raise SafetyError("成人元数据目录无法安全校验") from exc
+        stems = self._adult_effective_stems(lib_dir, stems_override)
+        poster_source = None
+        frame_face = None
+        if stems:
+            frame_result = self._adult_frame_poster(
+                name, lib_dir, self._adult_cover_stems(lib_dir, stems))
+            if frame_result:
+                poster_source = "frame"
+                frame_face = bool(frame_result.get("face"))
+            self._adult_write_metadata(lib_dir, stems, meta, name, {})
+        lib_dir = self._adult_rename_to_identity(
+            name, None, lib_dir, identity=identity,
+            source="filename")
+        self._adult_reconcile_delivered(name, lib_dir, stems)
+        entry.pop("meta_missing_until", None)
+        entry.pop("meta_missing", None)
+        entry.pop("plot_retry", None)
+        entry["meta"] = {key: None for key in
+                          ("original_title", "date", "tags", "maker",
+                           "series", "score", "cover", "title_zh",
+                           "plot", "actor_avatars")}
+        entry["meta"].update({
+            "title": meta.get("title"),
+            "actors": [],
+            "poster_source": poster_source,
+            "poster_frame_face": frame_face,
+            "source": "filename"})
+        entry["meta_fallback"] = True
+        entry["meta_written_at"] = time.time()
+        entry["fallback_retry_at"] = \
+            time.time() + FALLBACK_RETRY_SECONDS
+        (self._state.get("adult_organize_hold") or {}).pop(
+            name, None)
+        if isinstance(prefetched, dict) \
+                and prefetched.get("category") == "domestic":
+            self._audit(
+                "adult_keyword_domestic_fallback", name,
+                f"国产厂牌无番号体系，文件名兜底入库："
+                f"{str(meta.get('title') or '')[:60]}")
+        else:
+            self._audit(
+                "adult_unknown_fallback", name,
+                f"未知类无数据源，文件名兜底入库："
+                f"{str(meta.get('title') or '')[:60]}")
+        return "fallback"
+
     def _adult_retry_plot(self, name):
         """Re-ask javtxt for a title whose meta landed without a plot.
 
@@ -2143,7 +2369,9 @@ class AdultScrapeMixin:
             gained_title = bool(merged.get("title_zh")) \
                 and not stored.get("title_zh")
             if gained_plot or gained_title:
-                lib_dir = os.path.join(self._adult_library_root, code)
+                lib_dir = self._adult_current_lib_dir(
+                    name, code,
+                    self._adult_expected_lib_dir(name, code))
                 stems = self._adult_lib_stems(lib_dir)
                 if stems:
                     thumbs = self._adult_actor_thumbs(merged, lib_dir)
@@ -2304,7 +2532,8 @@ class AdultScrapeMixin:
     def _adult_retry_targets(self, lib_dir, stems):
         cover_stems = self._adult_cover_stems(lib_dir, stems)
         paths = [os.path.join(lib_dir, name) for name in
-                 ("poster.jpg", "folder.jpg", "backdrop.jpg")]
+                 ("poster.jpg", "folder.jpg", "backdrop.jpg",
+                  "fanart.jpg", "background.jpg")]
         for stem in cover_stems:
             paths.extend((stem + "-poster.jpg", stem + ".jpg",
                           stem + "-fanart.jpg"))
@@ -2381,7 +2610,7 @@ class AdultScrapeMixin:
         entry = self._state.get("adult_done", {}).get(name) or {}
         code = entry.get("code")
         lib_dir = self._adult_current_lib_dir(
-            name, code, os.path.join(self._adult_library_root, code))
+            name, code, self._adult_expected_lib_dir(name, code))
         stems = self._adult_effective_stems(lib_dir, None)
         validate_path(lib_dir, self._adult_library_root,
                       include_root=False)
@@ -2559,6 +2788,16 @@ class AdultScrapeMixin:
                     return True
                 if self._adult_creator_for(entry_name) is not None:
                     return True
+                if self._adult_filename_fallback_key(
+                        entry_name, entry):
+                    # Code-less filename fallback （未知 or
+                    # keyword-domestic): the 30-day recheck
+                    # re-judges the category and the residue
+                    # token, so the job exists even when no
+                    # token or no JavDB account does — the
+                    # apply refreshes the stamp without
+                    # spending a query in that case.
+                    return True
                 return self._adult_scrape_configured() and \
                     residue_search_token(entry_name) is not None
 
@@ -2572,6 +2811,8 @@ class AdultScrapeMixin:
             jobs += [(name, False) for name, entry in done.items()
                      if _job_eligible(name, entry) and entry.get("meta_fallback")
                      and now >= float(entry.get("fallback_retry_at", 0) or 0)
+                     and now >= float(entry.get("creator_retry_at", 0) or 0)
+                     and now >= float(entry.get("residue_retry_at", 0) or 0)
                      and now >= float(failed.get(name, {}).get(
                          "retry_at", 0) or 0)]
             jobs += [(name, True) for name, entry in done.items()
@@ -2632,14 +2873,26 @@ class AdultScrapeMixin:
                     self._adult_category(name, entry_code) == "domestic"
                 is_creator = not entry_code and \
                     self._adult_creator_for(name) is not None
+                fallback_key = not entry_code and \
+                    self._adult_filename_fallback_key(
+                        name, done.get(name) or {})
+                is_unknown_recheck = (
+                    bool(fallback_key) and (
+                        fallback_key == "domestic"
+                        or not (self._adult_scrape_configured()
+                                and residue_search_token(name)))
+                ) or (not entry_code and self._adult_classify_key(
+                    name, None) == "domestic")
                 # 国产 job 走 Javrate 直查：不取 JavDB 账号、不等
                 # 标题槽、不记账号成败（feng 2026-12-03 品类
                 # 直查；形状与欧美 job 不占账号相同）。无番号
                 # 创作者 job 走镜像直查，同样不占账号。
-                user = None if (is_domestic or is_creator) \
+                user = None if (is_domestic or is_creator
+                                or is_unknown_recheck) \
                     else self._adult_peek_user()
                 if user is None and not is_domestic \
-                        and not is_creator and not (
+                        and not is_creator \
+                        and not is_unknown_recheck and not (
                         self._adult_tpdb_enabled()
                         and self._adult_category(
                             name, entry_code)

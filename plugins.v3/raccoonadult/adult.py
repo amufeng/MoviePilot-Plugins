@@ -86,8 +86,10 @@ def _code_match(value):
     screening audit names the rule). Branch order and the
     stop-code fall-through are the historical behaviour,
     unchanged: FC2 first (its own digit gate), then the
-    standard letters-digits form, the numeric-led hybrid, and
-    the glued form."""
+    domestic 91-series (its prefix starts with digits, so it
+    must precede the standard branch that would eat its tail),
+    the standard letters-digits form, the numeric-led hybrid,
+    and the glued form."""
     # FC2: JavDB and most release names carry the number WITHOUT the
     # PPV segment (FC2-4048938 / FC2 4048938); only some uploaders write
     # FC2-PPV-4048938. Accept all three spellings and normalize to the
@@ -98,6 +100,19 @@ def _code_match(value):
     if match:
         return ("FC2-PPV-" + match.group(1),
                 match.start(), match.end(), "fc2")
+    # Domestic 91-series (91制片厂 / 果冻传媒, research
+    # 2026-12-18): the maker prefix itself starts with digits
+    # (91CM-173, 91MS-008, 91TV-…), so the standard branch
+    # below would capture only the CM-173 tail and the entry
+    # would classify as plain JAV. The whole 91xx segment is
+    # the prefix; the UN sub-series keeps its segment too
+    # (91CM-UN034). This branch must precede standard/hybrid.
+    match = re.search(
+        r"(?<![A-Z0-9])(91(?:KCM|BCM|YCM|XCM|CM|MS|TV))"
+        r"[-_]?(UN\d{2,5}|\d{2,5})(?![0-9A-Z])", value)
+    if match:
+        return (f"{match.group(1)}-{match.group(2)}",
+                match.start(), match.end(), "domestic-91")
     match = re.search(r"(?<![A-Z0-9])([A-Z]{2,6})[-_](\d{2,5})(?![0-9])", value)
     if match and match.group(1) not in _STOP_CODES:
         return (f"{match.group(1)}-{match.group(2)}",
@@ -216,8 +231,104 @@ def adult_code_conflict(text):
 # western releases — which carry no catalogue code at all and
 # which JavDB never indexes — route to TPDB by filename.
 
-AMATEUR_CODE_PREFIXES = frozenset({"SIRO", "GANA", "ARA", "MIUM", "LUXU"})
-DOMESTIC_CODE_PREFIXES = frozenset({"MD", "MDX", "MDS", "MK"})
+# Maker-prefix base, expanded 2026-12-18 from the two research
+# reports in hidden/research-{domestic,amateur}-prefixes-
+# 20261218.md (feng: 把基座做大做深). Prefixes are tiered by
+# how safely they decide alone:
+# - unconditional: the bare prefix decides (long/unique enough,
+#   or verified not used by the other side);
+# - lead-limited (amateur): three-letter prefixes that only
+#   decide with their numeric maker segment (420HOI, 348NTR —
+#   NTR and DCV have verified collisions in bare form);
+# - digit-length-limited (domestic): the same prefix exists on
+#   the Japanese side with a shorter digit segment, so only
+#   the 4-digit form is domestic (TM-0098 vs TM-001);
+# - context/threshold (domestic): digit length cannot split
+#   the two sides, so a Chinese-context filename or a digit
+#   value beyond the Japanese range decides (MD-0293 is
+#   domestic by value, MD-012 needs Chinese context).
+# MK left the table in the same pass: unverified on the
+# domestic side, in use on the Japanese side. User supplements
+# (extra_domestic / extra_amateur) stay unconditional.
+AMATEUR_CODE_PREFIXES = frozenset({
+    # Verified original five.
+    "SIRO", "GANA", "ARA", "MIUM", "LUXU",
+    # High-confidence additions (research table B).
+    "MAAN", "NTK", "SCUTE", "MFCS", "MFCW", "MFCL", "SIMM",
+    "STCV", "ORECZ", "ORECO", "OREMO", "ORENA", "SPAY",
+    "INSTC", "ESDX", "SABA", "SUPA", "HOIZ", "DOCS", "DOCD",
+    "SUKE",
+    # Medium-confidence sister lines with real code examples,
+    # admitted with their families (research table D).
+    "MFCC", "SIMW", "SIMO", "SIMP", "STCVS", "ORECS", "DSAM",
+    "DOKVD", "DOKB",
+})
+# Amateur three-letter prefixes: prefix -> the numeric maker
+# segment that must lead the code (420HOI-195 is amateur,
+# HOI-441 alone is not decided amateur).
+AMATEUR_LEAD_PREFIXES = {
+    "HOI": 420, "JAC": 390, "NTR": 348, "DDH": 498,
+    "MFC": 435, "POW": 420, "EVA": 326, "FCT": 326,
+    "ERK": 420, "STH": 420, "HHL": 420, "HPT": 420,
+    "INK": 326,
+}
+# DCV is the one lead-limited prefix whose bare form also
+# decides, at exactly a 3-digit segment (DCV-055 amateur,
+# DCV-07 is a 2007 cosplay IV on the other side).
+AMATEUR_DCV_LEAD = 277
+
+DOMESTIC_CODE_PREFIXES = frozenset({
+    # Two-letter, verified absent from the Japanese tables.
+    "XK", "XB", "KD", "TZ", "QD", "GX",
+    # Long compound prefixes, multi-source verified.
+    "RAS", "GDCM", "QQCM", "QQOG", "XJX", "JDSY", "XSJ",
+    "HUL", "MMZ", "DYTM", "SATM", "TWAV", "KXG", "HPP",
+    "WY", "MINI", "XBZ", "LBZ", "TZZ", "MAD",
+    # Sub-series variants, each listed exactly (family
+    # startswith matching would collide: MDYD is a Moodyz
+    # line, not 麻豆).
+    "MDWP", "MDSR", "MDCM", "MCY",
+    "TMW", "TMG", "TMP", "TMY", "TMSG",
+    "XKG", "XKQP", "XKTV", "XKTC", "XKVP", "XKGA", "XKKY",
+    "PMX", "PMC", "PME", "PMS", "PMA", "PMD", "PMTC",
+    "JDKR", "JDYP", "JDYA", "JDBC", "JDYG", "JDTY", "JDQP",
+    "IDG",
+    # 91-series: the prefix carries its digits (91CM-173);
+    # extraction keeps the whole segment (see _code_match).
+    "91CM", "91MS", "91KCM", "91BCM", "91YCM", "91XCM",
+    "91TV",
+})
+# Domestic only at a 4-digit segment (the Japanese side of
+# each prefix runs 3 digits). The raw digit length decides —
+# leading zeros are evidence, never stripped first.
+DOMESTIC_DIGIT_LENGTH_PREFIXES = frozenset({
+    "TM", "ID", "MDS", "MDX",
+})
+# Domestic with Chinese filename context, or a digit value
+# past the Japanese range: prefix -> minimum value that
+# decides alone (None = context only, no value decides).
+DOMESTIC_CONTEXT_PREFIXES = {
+    "MD": 62,    # Japanese MD-001~061; MD-0293 decides alone
+    "MSD": 100,  # Japanese MSD-001~006; MSD-117 decides alone
+    "PM": None, "JD": None, "LB": None, "DX": None,
+}
+# Code-less domestic makers recognized by name keyword
+# (research section four, distinctive entries only): a
+# code-less, non-western, non-creator entry whose filename
+# carries one of these is domestic and lands on the filename
+# fallback. Latin keywords match case-insensitively; SWAG
+# additionally needs Chinese context (the bare English word
+# is too common to decide alone).
+DOMESTIC_NAME_KEYWORDS = (
+    "糖心Vlog", "糖心传媒", "优蜜传媒", "HongKongDoll",
+    "JVID", "草莓视频", "西瓜影视", "肉肉传媒", "桃花源",
+    "SWAG", "91茄子", "偶蜜国际", "叮叮映画", "哔哩传媒",
+    "映秀传媒", "模密传媒", "爱污传媒", "爱神传媒",
+    "狂点映像", "猛料原创", "维秘传媒", "萝莉社",
+    "PsychoPorn", "REAL野性派", "豚豚创媒", "宫美娱乐",
+    "爱妃传媒", "绝对领域", "麻麻传媒", "AV帝王", "微密圈",
+    "千禧传媒",
+)
 
 _WESTERN_DATE_RE = re.compile(
     r"(?<![0-9])(?:20(\d{2})|(\d{2}))[.\-_ ](\d{2})[.\-_ ](\d{2})(?![0-9])")
@@ -555,11 +666,124 @@ def episode_assignments(names):
     return result
 
 
+_DOMESTIC_91_PREFIX_RE = re.compile(
+    r"^(91(?:KCM|BCM|YCM|XCM|CM|MS|TV))-")
+_HAN_RE = re.compile(r"[㐀-䶿一-鿿]")
+_KANA_ONLY_RE = re.compile(r"[぀-ヿ]")
+
+
 def _code_alpha_prefix(code):
-    """The alphabetic maker prefix of a canonical code, skipping
-    the numeric segment of amateur forms (200GANA-… → GANA)."""
-    match = re.match(r"^(?:\d{2,3})?([A-Z]{2,6})-", str(code or "").upper())
+    """The maker prefix of a canonical code, skipping the
+    numeric segment of amateur forms (200GANA-… → GANA). The
+    domestic 91-series keeps its digits: the whole 91CM
+    segment is the prefix, not the CM tail."""
+    text = str(code or "").upper()
+    match = _DOMESTIC_91_PREFIX_RE.match(text)
+    if match:
+        return match.group(1)
+    match = re.match(r"^(?:\d{2,3})?([A-Z]{2,6})-", text)
     return match.group(1) if match else ""
+
+
+def _code_shape(code):
+    """The deciding shape of one canonical code: (lead, digits)
+    where lead is the numeric maker segment of amateur forms
+    (420HOI-195 → 420, None when the code opens with letters)
+    and digits is the raw trailing digit segment, leading
+    zeros kept (MD-0293 → "0293"; the 91CM-UN034 sub-series
+    reports "034"). Digit length and value are category
+    evidence (see the prefix tiers), so nothing is normalized
+    away here."""
+    text = str(code or "").upper()
+    lead = None
+    match = re.match(r"^(\d{2,3})[A-Z]{3,5}-", text)
+    if match and not _DOMESTIC_91_PREFIX_RE.match(text):
+        lead = int(match.group(1))
+    match = re.search(r"-(?:UN)?(\d+)$", text)
+    return lead, match.group(1) if match else ""
+
+
+_HYBRID_CODE_RE = re.compile(r"^\d{2,3}([A-Z]{2,6}-\d+)$")
+
+
+def hybrid_bare_code(code):
+    """The bare form of a numeric-led amateur code
+    (300MAAN-114 → MAAN-114), or None when the code is not
+    numeric-led. The digit segment is the maker's MGStage
+    label number; JavDB and ThePornDB often catalogue these
+    titles WITHOUT it, so a definite miss on the full form
+    earns one retry on the bare form (NAS isolation test
+    2026-12-18: 300MAAN-114 missed on both sources while
+    MAAN-114 is the stored number). Identity never changes —
+    folder, ledger and NFO keep the entry's full code; this
+    only names the second query spelling. The domestic
+    91-series is excluded: there the digits are part of the
+    maker prefix itself (91CM-173 is not CM-173)."""
+    text = str(code or "").strip().upper()
+    if _DOMESTIC_91_PREFIX_RE.match(text):
+        return None
+    match = _HYBRID_CODE_RE.match(text)
+    return match.group(1) if match else None
+
+
+def _code_identity_fold(text):
+    """One code spelling folded for identity comparison:
+    upper-case, and the FC2 PPV segment dropped (JavDB stores
+    FC2-<digits> where the plugin's canonical form is
+    FC2-PPV-<digits> — the same split javdb.search already
+    translates at query time)."""
+    folded = str(text or "").strip().upper()
+    return re.sub(r"^FC2[- ]?PPV[- ]?", "FC2-", folded)
+
+
+def returned_code_acceptable(returned, code):
+    """Whether a scrape result's own code field may conclude
+    the entry carrying ``code``: the full form, or — for a
+    numeric-led code answered on its bare-form retry — the
+    bare form. Anything else is another title's record and
+    counts as a miss, never a conclusion. An absent code
+    field is acceptable: both sources already exact-match
+    the number inside their clients (javdb._search_host
+    compares the stored number to the query, TPDB
+    _code_matches likewise), and their normalized metadata
+    carries no code field today — this guard pins the
+    contract at the mixin boundary so a future field cannot
+    silently reintroduce cross-title conclusions."""
+    if not str(returned or "").strip():
+        return True
+    accepted = {_code_identity_fold(code)}
+    bare = hybrid_bare_code(code)
+    if bare:
+        accepted.add(_code_identity_fold(bare))
+    return _code_identity_fold(returned) in accepted
+
+
+def _has_chinese_context(name):
+    """Whether a filename carries Chinese context: Han
+    characters without kana. A Japanese title's kanji always
+    travel with kana, so kana presence vetoes the signal —
+    MD-012 with a Japanese title stays Japanese, MD-012 with
+    a Chinese title is 麻豆."""
+    text = str(name or "")
+    return bool(_HAN_RE.search(text)) \
+        and not _KANA_ONLY_RE.search(text)
+
+
+def adult_domestic_keyword(name):
+    """The domestic maker keyword one filename carries, or
+    None. Latin keywords match case-insensitively; SWAG
+    additionally requires Chinese context. This only names
+    the keyword — whether it decides the category (code-less,
+    non-western, non-creator) is the category table's call."""
+    text = str(name or "")
+    lowered = text.lower()
+    for keyword in DOMESTIC_NAME_KEYWORDS:
+        if keyword.lower() not in lowered:
+            continue
+        if keyword == "SWAG" and not _has_chinese_context(text):
+            continue
+        return keyword
+    return None
 
 
 def western_release_parts(name):
@@ -628,14 +852,156 @@ def creator_signature_of(name):
     return None
 
 
+# --- Category table: the ONE definition of every category ---
+# feng 2026-12-18: categories may grow beyond the first list, so
+# key, library folder name and the deciding rule live together
+# in this single table, in display order. Scrape routing
+# (adult_category_of), classify-by-category library folders,
+# the locate fallback's folder set, stock re-sorting and the
+# settings/README category list all derive from these rows —
+# a new category is one new row here, and stock already in the
+# library re-sorts itself through the classify migration.
+#
+# Each rule receives one context dict: name, code (uppercased,
+# "" when code-less), prefix (the code's maker prefix), lead
+# (the numeric maker segment of amateur forms, or None),
+# digit_len / digit_value (the raw trailing digit segment's
+# length and value — leading zeros are evidence), has_cjk
+# (Chinese filename context), source (the scrape conclusion's
+# source, or None) and the two settings-appendable prefix
+# sets. Rules must stay mutually exclusive in table order:
+# code-bearing entries are claimed by exactly one code row
+# (the jav row excludes the FC2 / amateur / domestic shapes
+# through the same predicates those rows use), a code-less
+# western shape beats a creator signature, and a myfans
+# conclusion beats the western shape. The domestic row also
+# claims code-less entries by maker keyword — never against
+# a code (the code decides), a western shape, a creator
+# signature or a myfans conclusion. ``routing`` is the key
+# scrape routing knows the row by; classify-only rows
+# (creator / unknown) route as "unknown", so self-made and
+# short-drama entries stay outside the scraping lines exactly
+# as before. The unknown row's folder is 未知 (feng
+# 2026-12-18): with classify-by-category on, an entry no
+# source claims lands there on a filename fallback instead
+# of staying out of the library; keyword-domestic entries
+# land the same way in the 国产 folder.
+def _amateur_match(ctx):
+    """The amateur row's claim on one code, across the prefix
+    tiers: unconditional, lead-limited, the DCV exception,
+    and the settings supplement (unconditional)."""
+    if not ctx["code"]:
+        return False
+    prefix = ctx["prefix"]
+    if prefix in AMATEUR_CODE_PREFIXES \
+            or prefix in ctx["extra_amateur"]:
+        return True
+    if AMATEUR_LEAD_PREFIXES.get(prefix) is not None:
+        return ctx["lead"] == AMATEUR_LEAD_PREFIXES[prefix]
+    if prefix == "DCV":
+        return ctx["lead"] == AMATEUR_DCV_LEAD \
+            or (ctx["lead"] is None and ctx["digit_len"] == 3)
+    return False
+
+
+def _domestic_code_match(ctx):
+    """The domestic row's claim on one code, across the prefix
+    tiers: unconditional, digit-length-limited,
+    context/threshold, and the settings supplement
+    (unconditional)."""
+    if not ctx["code"]:
+        return False
+    prefix = ctx["prefix"]
+    if prefix in DOMESTIC_CODE_PREFIXES \
+            or prefix in ctx["extra_domestic"]:
+        return True
+    if prefix in DOMESTIC_DIGIT_LENGTH_PREFIXES:
+        return ctx["digit_len"] == 4
+    if prefix in DOMESTIC_CONTEXT_PREFIXES:
+        threshold = DOMESTIC_CONTEXT_PREFIXES[prefix]
+        return ctx["has_cjk"] or (
+            threshold is not None
+            and ctx["digit_value"] is not None
+            and ctx["digit_value"] >= threshold)
+    return False
+
+
+def _domestic_match(ctx):
+    """Domestic by code, or code-less by maker keyword. The
+    keyword layer never overrides a code, a western shape, a
+    creator signature or a myfans conclusion."""
+    if _domestic_code_match(ctx):
+        return True
+    return not ctx["code"] \
+        and ctx["source"] != "myfans" \
+        and not western_parts(ctx["name"]) \
+        and creator_signature_of(ctx["name"]) is None \
+        and adult_domestic_keyword(ctx["name"]) is not None
+
+
+ADULT_CATEGORY_TABLE = (
+    {"key": "jav", "folder": "日系", "routing": "jav",
+     "rule": lambda ctx: bool(ctx["code"])
+     and not ctx["code"].startswith(("FC2-PPV-", "FC2-"))
+     and not _amateur_match(ctx)
+     and not _domestic_code_match(ctx)},
+    {"key": "amateur", "folder": "素人", "routing": "amateur",
+     "rule": _amateur_match},
+    {"key": "fc2", "folder": "FC2", "routing": "fc2",
+     "rule": lambda ctx: ctx["code"].startswith(
+         ("FC2-PPV-", "FC2-"))},
+    {"key": "domestic", "folder": "国产", "routing": "domestic",
+     "rule": _domestic_match},
+    {"key": "western", "folder": "欧美", "routing": "western",
+     "rule": lambda ctx: not ctx["code"]
+     and ctx["source"] != "myfans"
+     and bool(western_parts(ctx["name"]))},
+    {"key": "creator", "folder": "创作者", "routing": None,
+     "rule": lambda ctx: ctx["source"] == "myfans"
+     or (not ctx["code"]
+         and creator_signature_of(ctx["name"]) is not None)},
+    {"key": "other", "folder": "未知", "routing": None,
+     "rule": lambda ctx: True},
+)
+
+# Derived views of the table — never restate the folder list.
+ADULT_CATEGORY_FOLDER_NAMES = tuple(
+    row["folder"] for row in ADULT_CATEGORY_TABLE)
+ADULT_CATEGORY_FOLDERS = frozenset(ADULT_CATEGORY_FOLDER_NAMES)
+
+
+def _adult_category_row(name, code, extra_domestic=(),
+                        extra_amateur=(), source=None):
+    code = str(code or "").upper()
+    lead, digits = _code_shape(code)
+    ctx = {"name": name, "code": code,
+           "prefix": _code_alpha_prefix(code),
+           "lead": lead,
+           "digit_len": len(digits),
+           "digit_value": int(digits) if digits else None,
+           "has_cjk": _has_chinese_context(name),
+           "source": source,
+           "extra_domestic": extra_domestic or (),
+           "extra_amateur": extra_amateur or ()}
+    for row in ADULT_CATEGORY_TABLE:
+        if row["rule"](ctx):
+            return row
+    return ADULT_CATEGORY_TABLE[-1]
+
+
 def adult_category_of(name, code, extra_domestic=(), extra_amateur=()):
     """Classify one adult entry for scrape routing.
 
     Code-bearing entries classify by their code (FC2 / amateur /
-    domestic / plain JAV); a code-less entry is "western" only
-    when its filename carries the western release shape, else
-    "unknown" (self-made / short-drama entries stay outside the
-    scraping lines entirely, as before).
+    domestic / plain JAV) through the tiered maker-prefix base;
+    a code-less entry is "domestic" when its filename carries a
+    domestic maker keyword, "western" when it carries the
+    western release shape, else "unknown" (self-made /
+    short-drama entries stay outside the scraping lines
+    entirely, as before). Keyword-domestic routing reads
+    "domestic" like coded domestic — the gate still requires a
+    code for the Javrate lookup, so keyword entries take the
+    filename fallback and never spend a JavDB query.
 
     ``extra_domestic`` / ``extra_amateur`` are the
     settings-appendable classification prefixes (screening v2
@@ -646,19 +1012,30 @@ def adult_category_of(name, code, extra_domestic=(), extra_amateur=()):
     change. Pure prefix strings, never patterns, and they only
     ever ADD to the built-in sets.
     """
-    code = str(code or "").upper()
-    if code.startswith(("FC2-PPV-", "FC2-")):
-        return "fc2"
-    prefix = _code_alpha_prefix(code)
-    if prefix in AMATEUR_CODE_PREFIXES or prefix in extra_amateur:
-        return "amateur"
-    if prefix in DOMESTIC_CODE_PREFIXES or prefix in extra_domestic:
-        return "domestic"
-    if code:
-        return "jav"
-    if western_parts(name):
-        return "western"
-    return "unknown"
+    row = _adult_category_row(name, code, extra_domestic,
+                              extra_amateur)
+    return row["routing"] or "unknown"
+
+
+def adult_classify_category(name, code, extra_domestic=(),
+                            extra_amateur=(), source=None):
+    """The classify-by-category key for one entry: the routing
+    categories plus creator (a myfans conclusion, or a code-less
+    creator-signature name that is not western-shaped) and
+    unknown (the 未知 folder) for everything no row claims. A
+    code decides first; code-less, a domestic maker keyword,
+    the western shape and the creator signature decide in
+    table order."""
+    return _adult_category_row(
+        name, code, extra_domestic, extra_amateur, source)["key"]
+
+
+def adult_category_folder(name, code, extra_domestic=(),
+                          extra_amateur=(), source=None):
+    """The library category folder for one entry, from the same
+    table row adult_classify_category resolves."""
+    return _adult_category_row(
+        name, code, extra_domestic, extra_amateur, source)["folder"]
 
 
 def frame_candidate_timestamps(duration):
@@ -774,6 +1151,46 @@ def western_fallback_meta(name):
         if parts.get("date"):
             meta["date"] = parts["date"]
     return meta
+
+
+_UNKNOWN_EDGE_TOKENS = frozenset({
+    "字幕版", "中字版", "完整版", "无删减版", "高清版",
+    "珍藏版", "修复版",
+})
+
+
+def unknown_meta_from_name(name):
+    """Filename fallback for an entry no category claims.
+
+    Korean, self-shot and similar titles have no scrape source
+    behind them; with classify-by-category on they land in the
+    未知 folder on this record (feng 2026-12-18) instead of
+    staying out of the library. The title is the entry name
+    cleaned of release machinery only — extension, site
+    watermarks at either edge, bracket punctuation (the text
+    inside brackets is title substance here, so it is kept,
+    unlike the coded fallback where brackets carry promo
+    text), and the shared tech-token set — with the descriptive
+    body kept whole. No actor is guessed from the name and no
+    score, plot or date is invented; the record declares the
+    filename namespace, exactly like the coded and western
+    filename fallbacks.
+    """
+    text = _stem_of(name)
+    text = re.sub(
+        r"^[A-Za-z0-9.-]+\.(?:com|net|org|cc|xyz|tv)@",
+        "", text, flags=re.IGNORECASE)
+    text = strip_site_suffix(text)
+    text = re.sub(r"[【】\[\]（）()]", " ", text)
+    fb = fallback_meta_from_name(text, None)
+    title = str(fb.get("title") or "").strip()
+    tokens = title.split()
+    while tokens and tokens[0] in _UNKNOWN_EDGE_TOKENS:
+        tokens.pop(0)
+    while tokens and tokens[-1] in _UNKNOWN_EDGE_TOKENS:
+        tokens.pop()
+    title = " ".join(tokens).strip() or _stem_of(name)
+    return {"title": title, "actors": [], "source": "filename"}
 
 
 def _xml_safe(value):

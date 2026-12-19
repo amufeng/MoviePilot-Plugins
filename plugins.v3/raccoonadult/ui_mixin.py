@@ -11,6 +11,8 @@ import os
 import time
 from typing import List, Optional
 
+from .adult import ADULT_CATEGORY_FOLDER_NAMES
+
 # JavDB 账号须知（feng 2026-12-05 批准四条，2026-12-13 改写为验证码服务自动登录）：
 # 设置页里只出现在底部备注（feng 2026-12-06 定：账号区不再重复挂一份），
 # README 里的同名小节是同一份文本的另一处落点——两处共用这一个
@@ -285,6 +287,11 @@ class UIMixin:
                              "text": text}], md=12))
 
         dir_items = self._directory_options()
+        # 品类清单从 adult.py 的判定表派生，备注文案不手写
+        # 第二份名单（feng 2026-12-18：新增品类只加表项）。
+        _category_list = "、".join(
+            ADULT_CATEGORY_FOLDER_NAMES[:-1]) + "和" \
+            + ADULT_CATEGORY_FOLDER_NAMES[-1]
 
         # 账号区（RT44 纯字段 + RT45 单备用）：纯表单字段，
         # 没有按钮。原来的「＋ 添加账号」/「删除」按钮走
@@ -317,6 +324,13 @@ class UIMixin:
                                  "value": "major"},
                                 {"title": "每次更新时",
                                  "value": "minor"}]}}], md=6),
+            col([{"component": "VSelect",
+                  "props": {"model": "classify_mode",
+                            "label": "入库分类",
+                            "items": [
+                                {"title": "不分类", "value": "off"},
+                                {"title": "按品类",
+                                 "value": "category"}]}}], md=6),
             col([tf("adult_javdb_user", "JavDB 账号")], md=6),
             col([tf("adult_javdb_password", "JavDB 密码",
                     type_="password")], md=6),
@@ -329,9 +343,9 @@ class UIMixin:
                     type_="text",
                     placeholder="当前在用的令牌可单独填写并留空账号密码；留空令牌时，才用账号密码自动登录")], md=6),
             col([tf("adult_domestic_prefixes", "国产前缀补充（逗号分隔，可选）",
-                    placeholder="内置 MD、MDX、MDS、MK；新国产厂牌的前缀写这里")], md=6),
+                    placeholder="内置厂牌已覆盖主流国产厂牌，新厂牌前缀写这里")], md=6),
             col([tf("adult_amateur_prefixes", "素人前缀补充（逗号分隔，可选）",
-                    placeholder="内置 SIRO、GANA、ARA、MIUM、LUXU；新素人厂牌的前缀写这里")], md=6),
+                    placeholder="内置厂牌已覆盖主流素人厂牌，新厂牌前缀写这里")], md=6),
         ]
 
         form = {"component": "VForm", "content": [
@@ -345,15 +359,17 @@ class UIMixin:
             row(col([{"component": "VSelect",
                       "props": {"model": "adult_directory", "label": "成人目录",
                                 "items": dir_items}}], md=4)),
-            # 媒体服务器：飞牛 / Emby 二选一（feng 2026-12-05，
-            # RT29 起「两者共用」档下线）。Emby 按与插件相同的
+            # 媒体服务器：飞牛 / Emby / 绿联三选一（feng
+            # 2026-12-05 定单选，RT29 起「两者共用」档下线；
+            # 绿联档 2026-12-17 内测加入）。Emby 按与插件相同的
             # 路径读成人库（RT51 起无单独路径设置）。
             title("媒体服务器"),
             row(col([{"component": "VSelect",
                       "props": {"model": "media_profile",
                                 "label": "读取成人库的前端",
                                 "items": [{"title": "飞牛影视", "value": "feiniu"},
-                                          {"title": "Emby", "value": "emby"}]}}],
+                                          {"title": "Emby", "value": "emby"},
+                                          {"title": "绿联影视", "value": "ugreen"}]}}],
                  md=4)),
             # 成人整理：全部成人控件收进同一个 VRow（App 渲染器把每个
             # VRow 各画一个面板，整组只能一行、扁平 VCol 自然换行）。
@@ -383,9 +399,15 @@ class UIMixin:
                   "ThePornDB 令牌在 theporndb.net 免费申请。"
                   "填了，欧美片和 JavDB 没收录的片子会多查这个备用源。"
                   "留空，备用源关闭。\n"
-                  "国产和素人的前缀补充只影响分类。"
-                  "遇到新厂牌，把前缀填进对应一栏，多个用逗号分隔。"
-                  "不用填正则。"),
+                  "前缀补充只影响分类，内置厂牌已覆盖主流国产与素人厂牌。"
+                  "新厂牌前缀填进对应一栏，逗号分隔，不用正则。\n"
+                  "入库分类默认不分类。选按品类后，片子按"
+                  + _category_list
+                  + "分文件夹，存量片子会自动搬进品类文件夹。"
+                  "认不出的片子进「未知」文件夹，标题用文件名，"
+                  "海报用视频画面，之后能认出来会自动改到对应品类。"
+                  "飞牛可能把搬过位置的片子当新条目，"
+                  "观看记录可能丢失。"),
             alert("warning", "JavDB 账号须知", JAVDB_ACCOUNT_NOTE),
         ]}
 
@@ -396,6 +418,7 @@ class UIMixin:
             "media_profile": "feiniu",
             "adult_enabled": False, "adult_run_once": False,
             "auto_poster_retry_mode": "major",
+            "classify_mode": "off",
             "adult_javdb_user": "", "adult_javdb_password": "",
             "adult_javdb_token": "",
             "adult_tpdb_token": "",
@@ -434,9 +457,13 @@ class UIMixin:
 
     def _adult_library_count(self):
         """Adult headline number = what the library actually holds:
-        top-level entries containing at least one video file. The
+        entry folders containing at least one video file. The
         adult_done ledger is cumulative history in mixed-era keys
-        and never gets pruned, so it cannot be the headline."""
+        and never gets pruned, so it cannot be the headline.
+        Both layouts count: flat entry folders at the root, and
+        entry folders one category folder down when
+        classify-by-category is on (the category folders
+        themselves and the .actors pool never count)."""
         root = getattr(self, "_adult_library_root", "") or ""
         if not root or not os.path.isdir(root):
             return 0
@@ -449,7 +476,21 @@ class UIMixin:
             if name.startswith("."):
                 continue
             path = os.path.join(root, name)
-            if os.path.isdir(path) and self._dir_has_video(path):
+            if not os.path.isdir(path):
+                continue
+            if name in ADULT_CATEGORY_FOLDER_NAMES:
+                try:
+                    entries = os.listdir(path)
+                except OSError:
+                    continue
+                for entry in entries:
+                    if entry.startswith("."):
+                        continue
+                    entry_path = os.path.join(path, entry)
+                    if os.path.isdir(entry_path) \
+                            and self._dir_has_video(entry_path):
+                        count += 1
+            elif self._dir_has_video(path):
                 count += 1
         return count
 

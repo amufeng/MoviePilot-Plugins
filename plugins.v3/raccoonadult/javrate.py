@@ -2,7 +2,8 @@
 category's ONLY external metadata source (feng 2026-12-03:
 routing is by category, not a global waterfall).
 
-Domestic codes (MD-/MK-/… prefixes) go DIRECTLY here: JavDB
+Domestic codes (the tiered maker-prefix base in adult.py)
+go DIRECTLY here: JavDB
 essentially never indexes them and every pointless query spends
 the rotation accounts' rate/ban budget, and ThePornDB's domestic
 coverage is a verified near-zero (MD-0293 miss). A definite

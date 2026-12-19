@@ -439,11 +439,11 @@ class AdultCoverMixin:
         atomic_write_bytes(target, payload)
         verify_written_file(target, self._adult_library_root)
 
-    def _adult_alias_emby_images(self, lib_dir, stem):
-        """Expose the images of one video stem under the names Emby
-        discovers. Only runs under the ``emby`` profile.
+    def _adult_alias_profile_images(self, lib_dir, stem):
+        """Expose the images of one video stem under the names the
+        active media-server profile discovers.
 
-        Verified against a live Emby 4.10.2 (2026-12-02):
+        Emby (verified against a live Emby 4.10.2, 2026-12-02):
         - ``<stem>-poster.jpg`` is natively read as the Primary image;
           ``poster.jpg`` / ``folder.jpg`` are folder-level fallbacks.
         - ``<stem>.jpg`` — the Feiniu BACKDROP name — is read by Emby
@@ -454,14 +454,30 @@ class AdultCoverMixin:
         and the Feiniu-named ``<stem>.jpg`` is renamed away (it is a
         hard link, so nothing is lost) because Feiniu is not reading
         this tree. ``poster.jpg`` and ``folder.jpg`` both carry the
-        portrait poster. Hard links, so no extra disk; existing
-        Emby-named files are replaced so a re-scrape supersedes stale
-        art. Only the first stem of a multi-video title should be
-        passed."""
-        from .mediaprofile import PROFILE_EMBY
+        portrait poster.
+
+        UGREEN （绿联影视， official UGOS Pro docs, beta 2026-12-17):
+        ``poster.jpg`` is the cover; the background name differs
+        between doc versions (``fanart.jpg`` for movies,
+        ``background.jpg`` for series), so both are written. A
+        same-name image is a cover candidate there too, so the
+        Feiniu ``<stem>.jpg`` jacket is renamed away exactly as
+        under Emby. No ``folder.jpg`` / ``backdrop.jpg`` — Emby
+        names UGREEN never documents.
+
+        Feiniu: the jacket belongs at ``<stem>.jpg``; when a
+        profile switch back finds it renamed away, it is restored
+        as a hard link from whichever alias still carries it.
+
+        Sources are resolved across every profile's names, so a
+        folder landed under one profile can be re-aliased under
+        another without re-scraping (the migration path). Hard
+        links, so no extra disk; existing alias files are replaced
+        so a re-scrape supersedes stale art. Only the first stem
+        of a multi-video title should be passed."""
+        from .mediaprofile import PROFILE_EMBY, PROFILE_FEINIU, \
+            PROFILE_UGREEN
         profile = getattr(self, "_media_profile", "feiniu")
-        if profile != PROFILE_EMBY:
-            return
         # ``stem`` may be absolute or a bare basename; resolve against
         # lib_dir so the sources are found either way.
         stem_base = os.path.basename(str(stem).rstrip("/\\"))
@@ -469,9 +485,18 @@ class AdultCoverMixin:
         jacket = os.path.join(lib_dir, stem_base + ".jpg")
         fanart = os.path.join(lib_dir, stem_base + "-fanart.jpg")
 
+        def _first_existing(candidates):
+            for candidate in candidates:
+                if os.path.lexists(candidate):
+                    return candidate
+            return None
+
         def _link(source, target):
+            if os.path.normpath(source) == os.path.normpath(target):
+                return
             source_stat = os.lstat(source)
-            validate_path(target, self._adult_library_root, include_root=False)
+            validate_path(target, self._adult_library_root,
+                          include_root=False)
             if os.path.lexists(target):
                 os.unlink(target)
             os.link(source, target)
@@ -479,15 +504,38 @@ class AdultCoverMixin:
                 target, self._adult_library_root,
                 (source_stat.st_dev, source_stat.st_ino))
 
-        if os.path.lexists(poster):
-            for name in ("poster.jpg", "folder.jpg"):
-                _link(poster, os.path.join(lib_dir, name))
-        if os.path.lexists(jacket):
-            _link(jacket, os.path.join(lib_dir, "backdrop.jpg"))
-            _link(jacket, fanart)
+        poster_source = _first_existing((
+            poster,
+            os.path.join(lib_dir, "poster.jpg"),
+            os.path.join(lib_dir, "folder.jpg")))
+        jacket_source = _first_existing((
+            jacket, fanart,
+            os.path.join(lib_dir, "backdrop.jpg"),
+            os.path.join(lib_dir, "fanart.jpg"),
+            os.path.join(lib_dir, "background.jpg")))
+        if profile == PROFILE_FEINIU:
+            if jacket_source and not os.path.lexists(jacket):
+                _link(jacket_source, jacket)
+            return
+        if poster_source:
+            _link(poster_source, os.path.join(lib_dir, "poster.jpg"))
+            if profile == PROFILE_EMBY:
+                _link(poster_source,
+                      os.path.join(lib_dir, "folder.jpg"))
+        if jacket_source:
+            if profile == PROFILE_EMBY:
+                _link(jacket_source,
+                      os.path.join(lib_dir, "backdrop.jpg"))
+                _link(jacket_source, fanart)
+            elif profile == PROFILE_UGREEN:
+                _link(jacket_source,
+                      os.path.join(lib_dir, "fanart.jpg"))
+                _link(jacket_source,
+                      os.path.join(lib_dir, "background.jpg"))
             # Feiniu is not reading this tree: drop the same-name
-            # jacket that would otherwise take Emby's Primary slot.
-            os.unlink(jacket)
+            # jacket that would otherwise take the cover slot.
+            if os.path.lexists(jacket):
+                os.unlink(jacket)
 
     def _adult_actors_pool_dir(self):
         """The shared actor-avatar pool: ``<library root>/.actors``.
@@ -621,7 +669,7 @@ class AdultCoverMixin:
         <stem>.jpg is the full jacket Feiniu reads as the backdrop,
         and doubles as the archive copy. Under the emby profile
         the folder-level poster.jpg / backdrop.jpg / folder.jpg are
-        added as hard links (see _adult_alias_emby_images). Existing
+        added as hard links (see _adult_alias_profile_images). Existing
         files are kept; repeated stems hardlink to the first file
         written per kind.
 
@@ -989,7 +1037,7 @@ class AdultCoverMixin:
                     f"{type(exc).__name__}")
         if stems:
             try:
-                self._adult_alias_emby_images(
+                self._adult_alias_profile_images(
                     os.path.dirname(stems[0]), os.path.basename(stems[0]))
             except (OSError, SafetyError) as exc:
                 logger.warning(
@@ -1071,7 +1119,7 @@ class AdultCoverMixin:
             self._adult_write_image(stem + "-poster.jpg", data)
             self._adult_write_image(stem + ".jpg", data)
         if stems:
-            self._adult_alias_emby_images(
+            self._adult_alias_profile_images(
                 os.path.dirname(stems[0]), os.path.basename(stems[0]))
         detail = {"chain": self._cover_chain, "kind": "asis",
                   "source_size": None, "window": None,
@@ -1252,7 +1300,7 @@ class AdultCoverMixin:
                     os.path.join(lib_dir, f"{stem}-poster.jpg"), poster)
                 self._adult_write_image(
                     os.path.join(lib_dir, f"{stem}.jpg"), poster)
-            self._adult_alias_emby_images(lib_dir, stems[0])
+            self._adult_alias_profile_images(lib_dir, stems[0])
             return True
         return False
 
@@ -1301,7 +1349,7 @@ class AdultCoverMixin:
                 os.path.join(lib_dir, f"{stem}-poster.jpg"), poster)
             self._adult_write_image(
                 os.path.join(lib_dir, f"{stem}.jpg"), raw)
-        self._adult_alias_emby_images(lib_dir, stems[0])
+        self._adult_alias_profile_images(lib_dir, stems[0])
         return True
 
     def _adult_place_ave_images(self, stems, jacket, code, name=None):
@@ -1346,7 +1394,7 @@ class AdultCoverMixin:
             self._adult_write_image(stem + "-poster.jpg", poster)
             self._adult_write_image(stem + ".jpg", backdrop)
         if stems:
-            self._adult_alias_emby_images(
+            self._adult_alias_profile_images(
                 os.path.dirname(stems[0]), os.path.basename(stems[0]))
         return source
 
@@ -1406,7 +1454,7 @@ class AdultCoverMixin:
             for stem in stems:
                 self._adult_write_image(stem + "-poster.jpg", data)
                 self._adult_write_image(stem + ".jpg", data)
-            self._adult_alias_emby_images(
+            self._adult_alias_profile_images(
                 os.path.dirname(stems[0]), os.path.basename(stems[0]))
             return True
         except Exception:
@@ -1452,7 +1500,7 @@ class AdultCoverMixin:
             for stem in stems:
                 self._adult_write_image(stem + "-poster.jpg", data)
                 self._adult_write_image(stem + ".jpg", data)
-            self._adult_alias_emby_images(
+            self._adult_alias_profile_images(
                 os.path.dirname(stems[0]), os.path.basename(stems[0]))
             return True
         except Exception:
@@ -1784,7 +1832,7 @@ class AdultCoverMixin:
             for stem in stems:
                 self._adult_write_image(stem + "-poster.jpg", poster)
                 self._adult_write_image(stem + ".jpg", fanart)
-            self._adult_alias_emby_images(lib_dir, stems[0])
+            self._adult_alias_profile_images(lib_dir, stems[0])
             return {"face": has_face}
         except Exception:
             logger.warning("浣熊 国产兜底抽帧海报失败（不影响入库）")

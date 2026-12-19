@@ -12,11 +12,14 @@ import os
 import stat
 import time
 import uuid
-from .adult import (adult_code_of, adult_codes_of, adult_folder_name,
+from .adult import (ADULT_CATEGORY_FOLDER_NAMES,
+                    ADULT_CATEGORY_FOLDERS, adult_category_folder,
+                    adult_classify_category,
+                    adult_code_of, adult_codes_of, adult_folder_name,
                     classify_part_name, episode_assignments,
                     episode_stem_name, parse_cd_stem,
                     parse_episode_stem, residue_search_token,
-                    western_fallback_meta,
+                    unknown_meta_from_name, western_fallback_meta,
                     western_identity_name)
 from .common import (FALLBACK_RETRY_SECONDS, SCRAPE_CONFLICT, SCRAPE_HIT,
                      SCRAPE_MISS, SCRAPE_RETRY, _pass_serialized,
@@ -43,7 +46,8 @@ from .safety import (SafetyError, cleanup_empty_dirs, is_within, parse_identity_
 _DELIVERED_SIDECAR_SUFFIXES = ("-poster.jpg", "-fanart.jpg",
                                ".nfo", ".jpg")
 _DELIVERED_FOLDER_FILES = ("movie.nfo", "tvshow.nfo", "poster.jpg",
-                           "folder.jpg", "backdrop.jpg")
+                           "folder.jpg", "backdrop.jpg", "fanart.jpg",
+                           "background.jpg")
 
 
 class AdultMixin:
@@ -108,6 +112,143 @@ class AdultMixin:
         with _state_guard(self):
             waiting = self._state.get("adult_waiting_config") or {}
             return waiting.pop(name, None) is not None
+
+    def _adult_classify_folder(self, name, code, source=None):
+        """The category folder for one entry under this
+        configuration's prefix supplements. The category table
+        in adult.py is the single definition; this wrapper only
+        feeds it the settings."""
+        return adult_category_folder(
+            name, code,
+            extra_domestic=getattr(
+                self, "_adult_extra_domestic_prefixes", ()),
+            extra_amateur=getattr(
+                self, "_adult_extra_amateur_prefixes", ()),
+            source=source)
+
+    def _adult_classify_on(self):
+        return getattr(self, "_classify_mode", "off") == "category"
+
+    def _adult_classify_key(self, name, code, source=None):
+        """The classify-by-category key under this
+        configuration's prefix supplements, from the same
+        table row the folder name derives from."""
+        return adult_classify_category(
+            name, code,
+            extra_domestic=getattr(
+                self, "_adult_extra_domestic_prefixes", ()),
+            extra_amateur=getattr(
+                self, "_adult_extra_amateur_prefixes", ()),
+            source=source)
+
+    def _adult_unknown_eligible(self, name, code):
+        """Whether one entry may land in the 未知 folder on a
+        filename fallback (feng 2026-12-18): only with
+        classify-by-category on (the 未知 folder exists only
+        inside the category layer), only code-less, and only
+        when no category row claims it — western and creator
+        entries keep their own routes and holds, coded entries
+        keep the coded gate."""
+        return self._adult_classify_on() and not code \
+            and self._adult_classify_key(name, None) == "other"
+
+    def _adult_keyword_domestic_eligible(self, name, code):
+        """Whether one entry may land in the 国产 folder on a
+        filename fallback: code-less, claimed domestic only by
+        a maker keyword in its name （糖心Vlog and kin — no code
+        system, so Javrate has nothing to look up). Same
+        classify-switch binding as the unknown fallback: the
+        keyword layer exists only inside the category layer,
+        and classify off keeps these entries out exactly as
+        before. A code-less domestic classify key can only be
+        the keyword claim — every coded tier needs a code."""
+        return self._adult_classify_on() and not code \
+            and self._adult_classify_key(name, None) == "domestic"
+
+    def _adult_expected_lib_dir(self, name, code, identity=None,
+                                source=None):
+        """Where one entry's library folder belongs under the
+        current classify setting: flat at the library root, or
+        one category folder down when classify-by-category is
+        on. Every planned library path resolves through here —
+        the organizer's landing plan, the scrape applies'
+        expected folder, the identity rename's target — so the
+        two layouts can never drift apart per call site."""
+        lib_root = self._adult_library_root
+        folder = adult_folder_name(name, code, identity)
+        if getattr(self, "_classify_mode", "off") == "category":
+            return os.path.join(
+                lib_root,
+                self._adult_classify_folder(name, code, source),
+                folder)
+        return os.path.join(lib_root, folder)
+
+    def _adult_repoint_ledger_paths(self, repoint):
+        """Rewrite every ledger path a folder move invalidates,
+        through ``repoint``: every pairing's library path, any
+        pending-delete / approval item quoting one, and every
+        done record's delivered / unknown_seen sets.
+
+        Scoped by PATH, never by entry name (2026-12-18,
+        SSIS-816): two done records can share one library
+        folder under different names, and a name-scoped
+        repoint left the other record — and its pairings —
+        quoting the vanished flat path, which deletion
+        detection then read as a library-side deletion and
+        queued for sync-delete. ``repoint`` itself only
+        rewrites paths inside the moved folder (or the exact
+        files a rename moved), so sweeping the whole ledger
+        touches nothing else. Shared by the identity rename
+        and the classify migration so a folder move can never
+        leave one store pointing at the vanished path."""
+        for pair in (self._state.get("adult_links", {})
+                     or {}).values():
+            if isinstance(pair, dict) \
+                    and isinstance(pair.get("lib"), str) \
+                    and pair["lib"]:
+                pair["lib"] = repoint(pair["lib"])
+        for store_key in ("adult_pending", "pending_approval"):
+            for item in self._state.get(store_key, []) or []:
+                if not isinstance(item, dict):
+                    continue
+                if store_key == "pending_approval" \
+                        and item.get("kind") != "adult":
+                    continue
+                for field in ("lib", "twin"):
+                    if isinstance(item.get(field), str) \
+                            and item[field]:
+                        item[field] = repoint(item[field])
+        for done_entry in (self._state.get("adult_done", {})
+                           or {}).values():
+            if not isinstance(done_entry, dict):
+                continue
+            for field in ("delivered", "unknown_seen"):
+                paths = done_entry.get(field)
+                if isinstance(paths, list) and paths:
+                    done_entry[field] = [
+                        repoint(path) if isinstance(path, str)
+                        else path for path in paths]
+
+    def _adult_prune_empty_category_dir(self, directory):
+        """Remove a category folder a move just emptied. Only an
+        empty directory whose name is a category folder and
+        whose parent is the library root is touched; anything
+        holding files stays."""
+        lib_root = self._adult_library_root
+        if not directory or not lib_root:
+            return
+        parent = os.path.dirname(os.path.normpath(directory))
+        if parent != os.path.normpath(lib_root):
+            return
+        if os.path.basename(os.path.normpath(directory)) \
+                not in ADULT_CATEGORY_FOLDERS:
+            return
+        if os.path.islink(directory):
+            return
+        try:
+            os.rmdir(directory)
+        except OSError:
+            pass
 
     @_serialized_state
     def _adult_bootstrap(self):
@@ -223,7 +364,7 @@ class AdultMixin:
         return self._adult_source_scan(name)[0]
 
     def _adult_dest_plan(self, name, code, files, is_dir, src_entry,
-                         identity=None, tv_form=False):
+                         identity=None, tv_form=False, source=None):
         """The landing plan for one entry: (dest_dir, dest_rels).
 
         dest_rels maps each source file to its library-side
@@ -237,8 +378,8 @@ class AdultMixin:
         destination; the caller formats the failure.
         """
         lib_root = self._adult_library_root
-        dest_dir = os.path.join(
-            lib_root, adult_folder_name(name, code, identity))
+        dest_dir = self._adult_expected_lib_dir(
+            name, code, identity, source)
         validate_path(dest_dir, lib_root, include_root=False)
         # 库侧文件名按主流刮削方案归一：带番号条目的视频改纯番号名
         # （单文件用番号本身，多文件按原名排序编号 -CD1、-CD2；
@@ -418,6 +559,7 @@ class AdultMixin:
         # 没有可用刮削路线时也属于未决：不创建视频硬链接，按失败退避重试。
         resolved = None
         western_identity = None
+        unknown_identity = None
         if code and self._adult_category(name, code) == "domestic" \
                 and self._adult_javrate_available():
             # 国产直查 Javrate（feng 2026-12-03 品类直查口径）：
@@ -526,7 +668,9 @@ class AdultMixin:
         residue_stamp = None
         if not code and resolved is None \
                 and self._adult_scrape_configured() \
-                and self._adult_creator_for(name) is None:
+                and self._adult_creator_for(name) is None \
+                and self._adult_classify_key(name, None) \
+                != "domestic":
             token = residue_search_token(name)
             if token:
                 # 残差路线闸门（RT16）：无番号的日本向未知条目
@@ -561,7 +705,48 @@ class AdultMixin:
                     self._audit(
                         "adult_residue_miss", name,
                         f"残差 JavDB 查询（{token}）明确未命中，"
-                        "暂不入库，30 天后复查")
+                        + ("按未知类文件名兜底入库，30 天后复查"
+                           if self._adult_unknown_eligible(
+                               name, code)
+                           else "暂不入库，30 天后复查"))
+        if resolved is None and (
+                self._adult_unknown_eligible(name, code)
+                or self._adult_keyword_domestic_eligible(
+                    name, code)):
+            # 文件名兜底入库（feng 2026-12-18）：韩国、自拍
+            # 流出、探花这类没有刮削源的未知条目，与糖心Vlog
+            # 这类只有厂牌名、没有番号体系的国产条目，分类
+            # 开启时不再留在下载侧——标题用文件名清洗结果作
+            # 身份，海报抽帧，落盘步备齐资源后才建链，与欧美
+            # 兜底同一框架，落点由品类判定决定（未知/国产
+            # 文件夹）。残差明确未命中的条目同样走这里，复查
+            # 戳随账本保留，30 天后刮削 pass 复查能否升级
+            # 正式结论；旧 hold 戳清掉，不让存量条目被挡。
+            # 分类关闭时本分支不存在，行为与此前完全一致。
+            unknown_meta = unknown_meta_from_name(name)
+            unknown_identity = western_identity_name(
+                unknown_meta.get("title")) or western_identity_name(
+                    adult_folder_name(name, None)) \
+                or adult_folder_name(name, None)
+            resolved = ("unknown", {
+                "meta": unknown_meta,
+                "identity": unknown_identity,
+                "category": self._adult_classify_key(
+                    name, None)})
+            if residue_stamp is not None:
+                done_entry = self._state.setdefault(
+                    "adult_done", {}).setdefault(name, {})
+                done_entry["residue_retry_at"] = residue_stamp
+            (self._state.get("adult_organize_hold")
+             or {}).pop(name, None)
+            try:
+                dest_dir, dest_rels = self._adult_dest_plan(
+                    name, None, files, is_dir, src_entry,
+                    identity=unknown_identity, source="filename")
+            except SafetyError as exc:
+                return ("failed",
+                        f"成人目标目录不安全：{exc}",
+                        code, 0, None, [])
         if resolved is None:
             if residue_stamp is not None:
                 self._state.setdefault(
@@ -595,11 +780,17 @@ class AdultMixin:
             plan_videos = [p for p in files
                            if os.path.splitext(p)[1].lower()
                            in self._ADULT_VIDEO_EXTS]
-            if (code or western_identity) and len(plan_videos) > 1:
+            plan_identity = western_identity or unknown_identity
+            if (code or plan_identity) and len(plan_videos) > 1:
                 try:
                     dest_dir, dest_rels = self._adult_dest_plan(
                         name, code, files, is_dir, src_entry,
-                        identity=western_identity, tv_form=True)
+                        identity=plan_identity, tv_form=True,
+                        source=("filename"
+                                if resolved[0] == "unknown"
+                                else resolved[1].get("source")
+                                if isinstance(resolved[1], dict)
+                                else None))
                     tv_form = True
                 except SafetyError as exc:
                     return ("failed",
@@ -643,11 +834,17 @@ class AdultMixin:
                                    "backdrop.jpg"):
                     reserved_dests.add(
                         os.path.join(dest_dir, folder_art))
-            from .mediaprofile import PROFILE_EMBY
-            if getattr(self, "_media_profile", "feiniu") == PROFILE_EMBY:
+            from .mediaprofile import PROFILE_EMBY, PROFILE_UGREEN
+            profile = getattr(self, "_media_profile", "feiniu")
+            if profile == PROFILE_EMBY:
                 for emby_name in ("poster.jpg", "backdrop.jpg",
                                   "folder.jpg"):
                     reserved_dests.add(os.path.join(dest_dir, emby_name))
+            elif profile == PROFILE_UGREEN:
+                for ugreen_name in ("poster.jpg", "fanart.jpg",
+                                    "background.jpg"):
+                    reserved_dests.add(
+                        os.path.join(dest_dir, ugreen_name))
         # 国产 Javrate 命中不走 JAV 封面管线的预置：DMM/AVE
         # 查证与 1200px 门槛对国产官方封面（最大 700×394）无
         # 意义，封面由落盘步的 Javrate 专用分支原图放置（feng
@@ -929,14 +1126,45 @@ class AdultMixin:
                     failed.pop(n, None)
                     continue
                 if retry and time.time() < retry:
-                    continue
+                    # 分类开启后未知类与关键词国产走文件名兜
+                    # 底入库：分类关闭时「暂不入库」记下的退避
+                    # 不再挡它，开关一切换下一轮即兜底（与下方
+                    # 清旧 hold 同一口径，2026-12-18 隔离实测
+                    # 曾等满约 5 分钟退避）。只清 deferred 类
+                    # 退避（reason 以「暂不入库」结尾）——落
+                    # 盘失败、源扫描失败等真失败的退避照常生
+                    # 效，不让身份撞名之类的条目每轮重试刷屏；
+                    # 创作者条目品类不是未知/国产，不在此列。
+                    failed_entry = failed.get(n) or {}
+                    if not codes and str(
+                            failed_entry.get("reason") or ""
+                    ).endswith("暂不入库") and (
+                            self._adult_unknown_eligible(n, None)
+                            or self._adult_keyword_domestic_eligible(
+                                n, None)):
+                        failed.pop(n, None)
+                        changed = True
+                    else:
+                        continue
                 hold_until = float(
                     (self._state.get("adult_organize_hold") or {}
                      ).get(n, 0) or 0)
                 if hold_until and time.time() < hold_until:
-                    # 闸门等待态（如创作者平台暂无结论的 30 天
-                    # 节奏）：条目留在下载侧，期满自动重进整理。
-                    continue
+                    if (self._adult_unknown_eligible(n, None)
+                            or self._adult_keyword_domestic_eligible(
+                                n, None)) and not codes:
+                        # 分类开启后未知类与关键词国产走文件
+                        # 名兜底入库，残差未命中留下的旧 hold
+                        # 不再挡它（feng 2026-12-18）；创作者
+                        # 的 hold 不在此列，其品类不是未知。
+                        (self._state.get("adult_organize_hold")
+                         or {}).pop(n, None)
+                        changed = True
+                    else:
+                        # 闸门等待态（如创作者平台暂无结论的
+                        # 30 天节奏）：条目留在下载侧，期满
+                        # 自动重进整理。
+                        continue
                 todo.append(n)
                 scanned[n] = scan
             # 公平排序（RT27）：失败条目按上次尝试的先后排，
@@ -1131,7 +1359,8 @@ class AdultMixin:
             # 已落结论的作品复查一遍文件夹与账本交付集——任何
             # 一条落盘路径万一漏掉了收尾对账，巡检在这里补上
             # 并审计，不让残留靠人工发现。
-            self._adult_verify_delivered_sets()
+            if self._adult_verify_delivered_sets():
+                changed = True
             if changed:
                 self._save_state()
             if results:
@@ -1346,7 +1575,8 @@ class AdultMixin:
         code_dir = os.path.basename(entry_dir)
         candidates = {f"{stem}.nfo", f"{stem}-poster.jpg", f"{stem}.jpg",
                       f"{stem}-fanart.jpg", "movie.nfo", "poster.jpg",
-                      "backdrop.jpg", "folder.jpg"}
+                      "backdrop.jpg", "folder.jpg", "fanart.jpg",
+                      "background.jpg"}
         # TV-form works (RT36): the series record is the
         # folder's reason to exist once the last episode is
         # gone, the series-level artwork sits beside it, and
@@ -1455,9 +1685,10 @@ class AdultMixin:
         unlinks the Feiniu name there). Movie form: per-stem
         NFO/poster/jacket, plus the Emby profile's fanart,
         movie.nfo and folder-level names."""
-        from .mediaprofile import PROFILE_EMBY
-        emby = getattr(self, "_media_profile", "feiniu") \
-            == PROFILE_EMBY
+        from .mediaprofile import PROFILE_EMBY, PROFILE_UGREEN
+        profile = getattr(self, "_media_profile", "feiniu")
+        emby = profile == PROFILE_EMBY
+        ugreen = profile == PROFILE_UGREEN
         expected = set()
         for pair in (self._state.get("adult_links", {})
                      or {}).values():
@@ -1478,21 +1709,39 @@ class AdultMixin:
             expected.add(series + "-poster.jpg")
             if emby:
                 expected.add(series + "-fanart.jpg")
-            else:
+            elif not ugreen:
                 expected.add(series + ".jpg")
-            for art in ("poster.jpg", "folder.jpg", "backdrop.jpg"):
-                expected.add(os.path.join(lib_dir, art))
+            if ugreen:
+                # UGREEN series art: poster + the two background
+                # aliases; folder.jpg / backdrop.jpg are Emby
+                # names and the same-name series jacket would
+                # take the cover slot, so neither is delivered.
+                for art in ("poster.jpg", "fanart.jpg",
+                            "background.jpg"):
+                    expected.add(os.path.join(lib_dir, art))
+            else:
+                for art in ("poster.jpg", "folder.jpg",
+                            "backdrop.jpg"):
+                    expected.add(os.path.join(lib_dir, art))
         else:
             for stem in stems:
                 expected.add(stem + ".nfo")
                 expected.add(stem + "-poster.jpg")
-                expected.add(stem + ".jpg")
+                if not ugreen:
+                    # UGREEN reads a same-name image as a cover
+                    # candidate; the landscape jacket lives only
+                    # under the folder-level background aliases.
+                    expected.add(stem + ".jpg")
                 if emby:
                     expected.add(stem + "-fanart.jpg")
             if emby:
                 expected.add(os.path.join(lib_dir, "movie.nfo"))
                 for art in ("poster.jpg", "folder.jpg",
                             "backdrop.jpg"):
+                    expected.add(os.path.join(lib_dir, art))
+            if ugreen:
+                for art in ("poster.jpg", "fanart.jpg",
+                            "background.jpg"):
                     expected.add(os.path.join(lib_dir, art))
         return {os.path.normpath(path) for path in expected}
 
@@ -1570,13 +1819,16 @@ class AdultMixin:
             name, lib_dir, stems, present_stems)
         expected = self._adult_expected_delivered(
             name, lib_dir, derived)
-        if isinstance(entry, dict):
+        if isinstance(entry, dict) and not \
+                self._adult_profile_migration_needed(entry):
             # The ledger's recorded delivered set is the
             # reference the invariant is stated against: a
             # file it names is never a removal candidate, even
             # when this landing cannot re-derive its stem (the
             # completion backfill that recorded it ran under a
-            # different stem view).
+            # different stem view). After a profile switch the
+            # recorded set names the OLD profile's files, so it
+            # must not protect them from this reconcile.
             for path in entry.get("delivered") or []:
                 if is_within(path, lib_dir):
                     expected.add(os.path.normpath(path))
@@ -1638,6 +1890,13 @@ class AdultMixin:
             entry["delivered"] = sorted(
                 path for path in expected
                 if os.path.lexists(path))
+            # The folder now matches the current profile's
+            # delivered set; stamp the record so a later profile
+            # switch is detected as a migration. Every landing
+            # route ends in this reconcile, so one stamp point
+            # covers coded, western and creator conclusions.
+            entry["media_profile"] = getattr(
+                self, "_media_profile", "feiniu")
             if patrol:
                 seen = set(entry.get("unknown_seen") or [])
                 fresh = [p for p in unknown if p not in seen]
@@ -1655,6 +1914,214 @@ class AdultMixin:
         return {"removed": removed, "unknown": unknown,
                 "mismatch": bool(failed)}
 
+    def _adult_profile_migration_needed(self, entry):
+        """Whether a concluded work's folder was delivered under a
+        different media-server profile than the current setting
+        and must be re-aliased.
+
+        The done record stamps ``media_profile`` at landing. A
+        record without the stamp predates stamping: under feiniu
+        or emby it is taken as already matching the setting
+        (those profiles existed when it landed; stamping it
+        silently is enough, no full-library rewrite on upgrade).
+        Under ugreen a stamp-less record can only be pre-switch
+        stock — ugreen did not exist when it landed — so it
+        always migrates."""
+        from .mediaprofile import PROFILE_UGREEN
+        current = getattr(self, "_media_profile", "feiniu")
+        recorded = entry.get("media_profile") if isinstance(
+            entry, dict) else None
+        if recorded:
+            return recorded != current
+        return current == PROFILE_UGREEN
+
+    def _adult_migrate_entry_profile(self, name, entry, lib_dir):
+        """Re-deliver one concluded work under the current
+        profile from its recorded scrape conclusion — no source
+        is re-queried. Images are re-aliased across profile
+        names (hard links), NFOs rewritten from the ledger meta
+        with pool-only actor thumbs, then the delivered-set
+        reconcile removes the old profile's files so a switch
+        leaves no residue. The recorded delivered set is dropped
+        first: it names the OLD profile's files and would
+        otherwise protect them from the reconcile. Returns True
+        when the migration ran."""
+        stems = self._adult_folder_stems(name, lib_dir)
+        if not stems:
+            return False
+        cover_stems = self._adult_cover_stems(lib_dir, stems)
+        for cover_stem in cover_stems:
+            self._adult_alias_profile_images(lib_dir, cover_stem)
+        meta = entry.get("meta") or {}
+        thumbs = {}
+        for actor in meta.get("actors") or []:
+            pooled = self._adult_pool_avatar(actor)
+            if pooled:
+                thumbs[actor] = pooled
+        self._adult_write_metadata(
+            lib_dir, stems, meta, entry.get("code"), thumbs)
+        entry.pop("delivered", None)
+        self._adult_reconcile_delivered(
+            name, lib_dir, stems, patrol=True)
+        entry["media_profile"] = getattr(
+            self, "_media_profile", "feiniu")
+        self._audit(
+            "adult_profile_migrated", name,
+            f"媒体服务器档位切换为 {entry['media_profile']}，"
+            "已按账本结论重写本地文件")
+        return True
+
+    def _adult_migrate_entry_classify(self, name, entry, lib_dir):
+        """Move one concluded work's folder to the parent the
+        current classify setting prescribes (feng 2026-12-18):
+        the category folder when classify-by-category is on, the
+        library root when it is off. Only the parent layer moves
+        — the folder name never changes here — and the category
+        is recomputed from the entry name, the ledger code and
+        the recorded conclusion source, so a category-table or
+        prefix-supplement change re-sorts stock the same way a
+        setting switch does.
+
+        The rename, the ledger repoint and the state save run
+        under the state lock: deletion detection and pending
+        execution are state-serialized, so neither can observe
+        the half-moved state (folder gone from the old path,
+        ledger still quoting it) and mistake the move for a
+        library-side deletion. A target that already exists
+        abandons the move whole — nothing is overwritten, the
+        entry stays where it is, and the blocked target is
+        stamped on the record so the audit says it once, not
+        every patrol. Returns (lib_dir, changed): the folder to
+        continue the patrol with, and whether anything moved or
+        was stamped."""
+        lib_root = self._adult_library_root
+        if not lib_root or not lib_dir:
+            return lib_dir, False
+        folder = os.path.basename(os.path.normpath(lib_dir))
+        if getattr(self, "_classify_mode", "off") == "category":
+            # The category derives from the entry name and the
+            # ledger code alone; the recorded conclusion source
+            # only breaks the creator tie. A record without
+            # meta (欲镜 SKIT stock, 2026-12-18) therefore
+            # still sorts — code-less and claimed by no row, it
+            # lands in 未知 — instead of staying flat forever.
+            meta = entry.get("meta")
+            source = meta.get("source") \
+                if isinstance(meta, dict) else None
+            try:
+                category = self._adult_classify_folder(
+                    name, entry.get("code"), source) \
+                    if isinstance(name, str) and name else None
+            except Exception as exc:
+                category = None
+                reason = f"品类判定失败（{type(exc).__name__}）"
+            else:
+                reason = "条目名为空，无法判定品类"
+            if not category:
+                # Keep the entry where it is and say why once:
+                # the blocked stamp (the current folder — there
+                # is no target to quote) suppresses a repeat
+                # audit every patrol, and clears itself through
+                # the normal paths once a category derives.
+                if entry.get("classify_blocked_target") \
+                        == lib_dir:
+                    return lib_dir, False
+                entry["classify_blocked_target"] = lib_dir
+                self._audit(
+                    "adult_classify_blocked", name,
+                    f"{reason}，保留原位置：{folder}")
+                return lib_dir, True
+            parent = os.path.join(lib_root, category)
+        else:
+            parent = lib_root
+        target_dir = os.path.join(parent, folder)
+        if os.path.normpath(target_dir) \
+                == os.path.normpath(lib_dir):
+            if entry.pop("classify_blocked_target", None) \
+                    is not None:
+                return lib_dir, True
+            return lib_dir, False
+        blocked = None
+        try:
+            validate_path(lib_dir, lib_root, include_root=False)
+            validate_path(target_dir, lib_root,
+                          include_root=False)
+        except (SafetyError, OSError):
+            blocked = "目标位置无法安全校验"
+        if blocked is None and os.path.islink(lib_dir):
+            blocked = "条目文件夹是符号链接"
+        if blocked is None and os.path.lexists(parent) \
+                and (os.path.islink(parent)
+                     or not os.path.isdir(parent)):
+            blocked = "品类文件夹位置已被文件占用"
+        if blocked is None and os.path.normpath(parent) \
+                == os.path.normpath(lib_dir):
+            # The entry folder itself carries the category name
+            # it would move into: the target would sit inside
+            # the folder being moved.
+            blocked = "条目文件夹与品类文件夹同名"
+        if blocked is None and os.path.lexists(target_dir):
+            blocked = "目标文件夹已存在"
+        if blocked is not None:
+            if entry.get("classify_blocked_target") == target_dir:
+                return lib_dir, False
+            entry["classify_blocked_target"] = target_dir
+            self._audit(
+                "adult_classify_blocked", name,
+                f"{blocked}，保留原位置：{folder}")
+            return lib_dir, True
+        old_parent = os.path.dirname(os.path.normpath(lib_dir))
+        with _state_guard(self):
+            # Re-check inside the lock: the folder set the
+            # decision was made on must still be the folder set
+            # being moved.
+            if os.path.lexists(target_dir) \
+                    or not os.path.isdir(lib_dir) \
+                    or os.path.islink(lib_dir):
+                if entry.get("classify_blocked_target") \
+                        == target_dir:
+                    return lib_dir, False
+                entry["classify_blocked_target"] = target_dir
+                self._audit(
+                    "adult_classify_blocked", name,
+                    f"目标文件夹已存在，保留原位置：{folder}")
+                return lib_dir, True
+            try:
+                # Same creation rule as every library folder:
+                # makedirs with the process umask, so the
+                # category folder is exactly as readable as the
+                # entry folders inside it.
+                os.makedirs(parent, exist_ok=True)
+                validate_path(target_dir, lib_root,
+                              include_root=False)
+                os.rename(lib_dir, target_dir)
+            except (OSError, SafetyError) as exc:
+                if entry.get("classify_blocked_target") \
+                        == target_dir:
+                    return lib_dir, False
+                entry["classify_blocked_target"] = target_dir
+                self._audit(
+                    "adult_classify_blocked", name,
+                    f"搬移失败（{type(exc).__name__}），"
+                    f"保留原位置：{folder}")
+                return lib_dir, True
+
+            def _repoint(path):
+                if path == lib_dir or path.startswith(
+                        lib_dir + os.sep):
+                    return target_dir + path[len(lib_dir):]
+                return path
+
+            self._adult_repoint_ledger_paths(_repoint)
+            entry.pop("classify_blocked_target", None)
+            self._audit(
+                "adult_classify_migrated", name,
+                f"入库分类：{folder} 已搬到"
+                f"{os.path.basename(parent) if parent != lib_root else '成人库根目录'}")
+            self._save_state()
+        self._adult_prune_empty_category_dir(old_parent)
+        return target_dir, True
+
     def _adult_verify_delivered_sets(self):
         """Patrol backstop for the delivered-set invariant
         (RT39): every concluded work's folder is re-checked
@@ -1669,16 +2136,53 @@ class AdultMixin:
         repaired = 0
         done = self._state.get("adult_done") or {}
         for name, entry in list(done.items()):
-            if not isinstance(entry, dict) \
-                    or not entry.get("meta"):
+            if not isinstance(entry, dict):
                 continue
             if entry.get("organize_incomplete"):
                 continue
+            # A record without a scrape conclusion (no meta, or
+            # meta without source/code) still takes part in the
+            # classify migration below: its category derives
+            # from the entry name and the ledger code, so stock
+            # like 欲镜 SKIT sorts into 未知 instead of staying
+            # flat at the library root. Only the profile
+            # migration and the delivered-set reconcile — which
+            # rewrite files from the recorded conclusion —
+            # require meta.
+            has_meta = isinstance(entry.get("meta"), dict) \
+                and bool(entry.get("meta"))
             try:
                 lib_dir = self._adult_locate_lib_dir(
                     name, entry.get("code"))
                 if not lib_dir:
                     continue
+                # Classify first: the folder's parent layer
+                # converges to the current setting before the
+                # profile migration and the delivered-set
+                # reconcile work inside it, so neither ever
+                # writes into a folder that is about to move.
+                lib_dir, classify_changed = \
+                    self._adult_migrate_entry_classify(
+                        name, entry, lib_dir)
+                if classify_changed:
+                    repaired += 1
+                if not has_meta:
+                    continue
+                if self._adult_profile_migration_needed(entry):
+                    # Profile switch: re-deliver from the ledger
+                    # conclusion; the migration ends in the same
+                    # reconcile, so no second pass is needed.
+                    if self._adult_migrate_entry_profile(
+                            name, entry, lib_dir):
+                        repaired += 1
+                    continue
+                if not entry.get("media_profile"):
+                    # Pre-stamping record already matching the
+                    # setting: stamp it so a later switch is
+                    # detected, without touching its files.
+                    entry["media_profile"] = getattr(
+                        self, "_media_profile", "feiniu")
+                    repaired += 1
                 result = self._adult_reconcile_delivered(
                     name, lib_dir, patrol=True)
             except Exception as exc:
@@ -1876,39 +2380,76 @@ class AdultMixin:
 
     def _adult_locate_lib_dir(self, name, code, identity=None):
         """The library folder the entry actually occupies, or
-        None when it cannot be determined: the top folder its
+        None when it cannot be determined: the entry folder its
         pairings quote (exactly one — a split entry is not
-        located), else the name-shaped folder when one exists
-        on disk. Shared by the rename reconcile and the scrape
-        applies, which must agree on where an entry sits."""
+        located), else a name-shaped folder on disk. Both
+        layouts locate: flat at the library root, and one
+        category folder down (classify-by-category), including
+        the mixed layout a setting switch leaves mid-migration.
+        Shared by the rename reconcile, the classify migration
+        and the scrape applies, which must agree on where an
+        entry sits."""
         from .metadata import MetadataError
         lib_root = self._adult_library_root
         if not lib_root:
             return None
-        target_dir = os.path.join(
-            lib_root, adult_folder_name(name, code, identity))
         links = self._state.get("adult_links", {})
-        tops = {}
+        candidates = set()
         for pair in links.values():
             if not isinstance(pair, dict) \
                     or pair.get("title") != name:
                 continue
             lib = pair.get("lib") or ""
             rel = os.path.relpath(lib, lib_root) if lib else ""
-            if rel and rel != "." \
-                    and not rel.startswith(".." + os.sep):
-                tops.setdefault(rel.split(os.sep)[0], []).append(lib)
+            if not rel or rel == "." \
+                    or rel.startswith(".." + os.sep):
+                continue
+            parts = rel.split(os.sep)
+            if parts[0] in ADULT_CATEGORY_FOLDERS \
+                    and len(parts) >= 2:
+                # Category layout: the entry folder is the
+                # second component, never the category folder
+                # itself. A flat entry folder that happens to
+                # carry a category name is the one ambiguity:
+                # when the two-component reading does not exist
+                # on disk but the flat folder does, the flat
+                # reading is the entry.
+                nested = os.path.join(lib_root, parts[0], parts[1])
+                flat = os.path.join(lib_root, parts[0])
+                if os.path.isdir(nested) \
+                        or not os.path.isdir(flat):
+                    candidates.add(nested)
+                else:
+                    candidates.add(flat)
+            else:
+                candidates.add(os.path.join(lib_root, parts[0]))
         current_dir = None
-        if len(tops) == 1:
-            current_dir = os.path.join(lib_root, next(iter(tops)))
-        elif not tops:
+        if len(candidates) == 1:
+            current_dir = next(iter(candidates))
+        elif not candidates:
             # No pairings quote this entry (a hand-built ledger,
             # or pairings not rebuilt yet): the name-shaped
-            # folder is the only other place its files can sit.
-            name_dir = os.path.join(
-                lib_root, adult_folder_name(name, None))
-            if name_dir != target_dir and os.path.isdir(name_dir):
-                current_dir = name_dir
+            # folders are the only other places its files can
+            # sit — flat and under every category folder, under
+            # both the identity name and the entry name. Exactly
+            # one on disk locates; several is a split entry and
+            # locates nothing.
+            folder_names = {
+                adult_folder_name(name, code, identity),
+                adult_folder_name(name, None),
+            }
+            found = set()
+            for folder in folder_names:
+                places = [os.path.join(lib_root, folder)]
+                places += [
+                    os.path.join(lib_root, category, folder)
+                    for category in ADULT_CATEGORY_FOLDER_NAMES]
+                for place in places:
+                    if os.path.isdir(place) \
+                            and not os.path.islink(place):
+                        found.add(place)
+            if len(found) == 1:
+                current_dir = next(iter(found))
         if current_dir is None or os.path.islink(current_dir) \
                 or not os.path.isdir(current_dir):
             return None
@@ -1928,7 +2469,7 @@ class AdultMixin:
         return self._adult_locate_lib_dir(name, code) or expected_dir
 
     def _adult_rename_to_identity(self, name, code, expected_dir,
-                                  identity=None):
+                                  identity=None, source=None):
         """Reconcile an organized entry's library folder and
         video stems with the identity its latest scrape
         conclusion established (feng 2026-12-04: 重新刮削以后
@@ -1969,8 +2510,12 @@ class AdultMixin:
         lib_root = self._adult_library_root
         if not lib_root:
             return expected_dir
-        target_dir = os.path.join(
-            lib_root, adult_folder_name(name, code, identity))
+        # The target parent follows the classify setting, so a
+        # re-scrape also converges the folder's parent layer
+        # (into its category folder, or back to the root when
+        # classify is off), not only its name.
+        target_dir = self._adult_expected_lib_dir(
+            name, code, identity, source)
         try:
             validate_path(target_dir, lib_root, include_root=False)
         except (SafetyError, MetadataError, OSError) as exc:
@@ -2063,7 +2608,17 @@ class AdultMixin:
         if not plan and not folder_moves:
             return current_dir
         blocked = None
-        if folder_moves and os.path.lexists(target_dir):
+        target_parent = os.path.dirname(target_dir)
+        if folder_moves and os.path.lexists(target_parent) \
+                and (os.path.islink(target_parent)
+                     or not os.path.isdir(target_parent)):
+            blocked = "品类文件夹位置已被文件占用"
+        if blocked is None and folder_moves and (
+                os.path.normpath(target_parent)
+                == os.path.normpath(current_dir)):
+            blocked = "条目文件夹与品类文件夹同名"
+        if blocked is None and folder_moves \
+                and os.path.lexists(target_dir):
             blocked = f"目标目录 {os.path.basename(target_dir)} 已存在"
         if blocked is None:
             planned_targets = set()
@@ -2089,56 +2644,57 @@ class AdultMixin:
         done_plan = []
         moved = False
         rename_error = None
-        try:
-            for old, new in plan:
-                os.rename(old, new)
-                done_plan.append((old, new))
-            if folder_moves:
-                os.rename(current_dir, target_dir)
-                moved = True
-        except OSError as exc:
-            rename_error = exc
-        effective_dir = target_dir if moved else current_dir
-        mapping = dict(done_plan)
+        # The moves, the ledger repoint and the save run under
+        # the state lock, the same critical section the classify
+        # migration uses: deletion detection is state-serialized
+        # and can never observe the folder gone from its old
+        # path while the ledger still quotes it.
+        with _state_guard(self):
+            try:
+                for old, new in plan:
+                    os.rename(old, new)
+                    done_plan.append((old, new))
+                if folder_moves:
+                    # Cross-category move: the target parent
+                    # (a category folder, or the root) is created
+                    # with the same makedirs rule as every library
+                    # folder before the folder rename lands.
+                    os.makedirs(target_parent, exist_ok=True)
+                    validate_path(target_dir, lib_root,
+                                  include_root=False)
+                    os.rename(current_dir, target_dir)
+                    moved = True
+            except (OSError, SafetyError) as exc:
+                rename_error = exc
+            effective_dir = target_dir if moved else current_dir
+            mapping = dict(done_plan)
 
-        def _repoint(path):
-            if not path:
+            def _repoint(path):
+                if not path:
+                    return path
+                if path in mapping:
+                    # The mapped name was computed inside the OLD
+                    # folder; the folder rewrite below still has
+                    # to move its directory component.
+                    path = mapping[path]
+                if moved and (path == current_dir
+                              or path.startswith(
+                                  current_dir + os.sep)):
+                    path = target_dir + path[len(current_dir):]
                 return path
-            if path in mapping:
-                # The mapped name was computed inside the OLD
-                # folder; the folder rewrite below still has
-                # to move its directory component.
-                path = mapping[path]
-            if moved and (path == current_dir
-                          or path.startswith(current_dir + os.sep)):
-                path = target_dir + path[len(current_dir):]
-            return path
 
-        for pair in pairs.values():
-            pair["lib"] = _repoint(pair.get("lib"))
-        for store_key in ("adult_pending", "pending_approval"):
-            for item in self._state.get(store_key, []) or []:
-                if not isinstance(item, dict):
-                    continue
-                if store_key == "pending_approval" \
-                        and item.get("kind") != "adult":
-                    continue
-                for field in ("lib", "twin"):
-                    if item.get(field):
-                        item[field] = _repoint(item[field])
-        # The recorded delivered set (RT39) quotes library
-        # paths too: repoint it with the same mapping, so the
-        # set reconciliation keeps attributing the work's own
-        # files after an identity rename instead of reading
-        # its history as foreign files.
-        done_entry = (self._state.get("adult_done") or {}).get(name)
-        if isinstance(done_entry, dict):
-            for field in ("delivered", "unknown_seen"):
-                if done_entry.get(field):
-                    done_entry[field] = [
-                        _repoint(path) for path in done_entry[field]]
-        if done_plan or moved:
-            self._save_state()
+            # Pairings, pending items and the recorded delivered
+            # set (RT39) all quote library paths: repoint them
+            # with the same mapping, so the set reconciliation
+            # keeps attributing the work's own files after an
+            # identity rename instead of reading its history as
+            # foreign files.
+            self._adult_repoint_ledger_paths(_repoint)
+            if done_plan or moved:
+                self._save_state()
+        if moved:
+            self._adult_prune_empty_category_dir(
+                os.path.dirname(os.path.normpath(current_dir)))
         if rename_error is not None:
             logger.error(
                 f"浣熊 成人改名中途失败 {name}: {rename_error}")

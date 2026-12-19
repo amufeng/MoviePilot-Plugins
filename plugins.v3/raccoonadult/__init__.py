@@ -59,9 +59,9 @@ from .common import (MEDIA_EXTS as MEDIA_EXTS,
 class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
               AdultCoverMixin, LinkageMixin, _PluginBase):
     plugin_name = "浣熊成人刮削"
-    plugin_desc = "成人内容自动刮削入库，支持飞牛、Emby"
+    plugin_desc = "成人内容自动刮削入库，支持飞牛、Emby、绿联"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.1.7"
+    plugin_version = "0.1.8"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoonadult_"
@@ -85,6 +85,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     _adult_tpdb_token = ""
     _adult_extra_domestic_prefixes = frozenset()
     _adult_extra_amateur_prefixes = frozenset()
+    _classify_mode = "off"
     _adult_clients = None
     _tpdb_client = None
     _adult_current_user = None
@@ -410,7 +411,14 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             if _raw_profile == "both":
                 logger.info(
                     "浣熊 媒体服务器配置是旧「两者共用」值，已按飞牛"
-                    "处理（现只支持飞牛 / Emby 二选一）")
+                    "处理（现支持飞牛、Emby、绿联三选一）")
+            # 入库分类（feng 2026-12-18 选定按品类分层）：默认
+            # 不分类，存量用户升级行为不变；选按品类后新入库进
+            # 品类文件夹，存量由巡检自动迁入。未知值归一不分类。
+            _classify_mode = str(config.get("classify_mode") or "") \
+                .strip().lower()
+            self._classify_mode = _classify_mode \
+                if _classify_mode in ("off", "category") else "off"
             self._adult_clients = {}
             self._tpdb_client = None
             self._tpdb_client_token = None
