@@ -18,7 +18,7 @@ https://github.com/amufeng/MoviePilot-Plugins
 
 | 图标 | 插件 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| <img src="icons/raccoon.png" width="48" alt="浣熊联动清理"> | [浣熊联动清理](plugins.v3/raccoon/README.md) | v0.9.125 | 联动删除与巡逻清理，待删清单确认后执行 |
+| <img src="icons/raccoonlinkclean.png" width="48" alt="浣熊联动清理"> | [浣熊联动清理](plugins.v3/raccoonlinkclean/README.md) | v0.1.0 | 删片联动清理原件与种子记录，巡逻判定死种与孤儿文件，待删清单确认后执行 |
 | <img src="icons/raccoonadult.png" width="48" alt="浣熊成人刮削"> | [浣熊成人刮削](plugins.v3/raccoonadult/README.md) | v0.1.8 | 成人内容自动刮削入库，支持飞牛、Emby、绿联 |
 
 ## 仓库结构
