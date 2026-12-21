@@ -1341,6 +1341,9 @@ class AdultMixin:
                     results.append(f"{code or name}" + (f"（{nfiles} 份文件）" if nfiles > 1 else ""))
                     self._audit("adult_organized", name,
                                 f"番号 {code or '无（按文件夹名）'}，硬链接 {nfiles} 份文件进成人库")
+                    self._record_event(
+                        "organize", "成人整理",
+                        f"{code or name} · 已入库")
                     changed = True
                 else:
                     e = failed.setdefault(name, {"count": 0})
@@ -1439,6 +1442,13 @@ class AdultMixin:
             pend_keys = {p.get("key") for p in pend}
             appr_keys = {i.get("key") for i in self._state.get("pending_approval", [])
                          if i.get("kind") == "adult"}
+            # 人工复核中的条目也算已排队：侦测不得再生成第二项，
+            # 否则复核重新排队时与侦测项叠加成重复待删。
+            for entry in self._state.get("legacy_pending_review", []) or []:
+                item = entry.get("item") if isinstance(entry, dict) else None
+                if isinstance(item, dict) and item.get("kind") == "adult" \
+                        and item.get("key"):
+                    appr_keys.add(item["key"])
             rejected = self._state.get("adult_rejected", {})
             now = time.time()
             due = now + self._delete_delay_minutes * 60
@@ -1528,6 +1538,9 @@ class AdultMixin:
             if expected != (st.st_dev, st.st_ino):
                 return False, "成人目标文件身份已变化"
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                if st.st_nlink > 1 and self._other_link_in_trash(twin, source):
+                    label = "原件" if twin == pair.get("dl") else "整理份"
+                    return False, f"{label}还有一份在飞牛回收站，先清回收站再删除"
                 return False, "成人目标不是唯一普通文件"
         except FileNotFoundError:
             return False, "成人目标已不存在"
@@ -2224,6 +2237,7 @@ class AdultMixin:
         if not self._side_effects_allowed():
             return False
         ok, reason = self._adult_gates_pass(item)
+        self._last_delete_fail_reason = "" if ok else reason
         if not ok:
             if reason == "成人目标已不存在":
                 return self._adult_retire_obsolete(item)

@@ -25,6 +25,66 @@ from .safety import SafetyError, is_within, validate_directory_pair
 
 
 class LinkageMixin:
+    # ---- 飞牛回收站识别 ----
+    # 飞牛删除把库侧文件移进回收站（.@#local/trash 镜像原路径），
+    # 硬链接数不降到 1，安全终核按设计拒绝删原件。终核/卡片/
+    # 通知要把这个原因说清，用户才知道先清回收站。
+
+    @staticmethod
+    def _trash_mirror_candidates(path):
+        """回收站里与 path 对应的镜像位置：飞牛把删掉的文件按
+        相对用户目录的原路径放进 .@#local/trash，逐层祖先都试。"""
+        if not path:
+            return []
+        path = os.path.abspath(str(path))
+        candidates = []
+        ancestor = os.path.dirname(path)
+        while True:
+            rel = os.path.relpath(path, ancestor)
+            candidates.append(os.path.join(
+                ancestor, ".@#local", "trash", rel))
+            parent = os.path.dirname(ancestor)
+            if parent == ancestor:
+                break
+            ancestor = parent
+        return candidates
+
+    def _other_link_in_trash(self, twin, source=None):
+        """目标还有别的硬链接、且其中一份在飞牛回收站里。"""
+        if not twin:
+            return False
+        try:
+            st = os.lstat(twin)
+        except OSError:
+            return False
+        if st.st_nlink <= 1:
+            return False
+        seen = {os.path.abspath(str(twin))}
+        for base in (twin, source):
+            for candidate in self._trash_mirror_candidates(base):
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                try:
+                    cst = os.lstat(candidate)
+                except OSError:
+                    continue
+                if (cst.st_dev, cst.st_ino) == (st.st_dev, st.st_ino):
+                    return True
+        return False
+
+    def _trash_warning_for_item(self, item):
+        """待删项的目标被回收站里的另一份挡住时的人话原因，
+        没挡住返回空串。"""
+        if not isinstance(item, dict) or item.get("kind") != "adult":
+            return ""
+        twin = item.get("twin")
+        source = item.get("lib") if twin == item.get("dl") else item.get("dl")
+        if not self._other_link_in_trash(twin, source):
+            return ""
+        label = "原件" if twin == item.get("dl") else "整理份"
+        return f"{label}还有一份在飞牛回收站，先清回收站再删除"
+
     def _validated_pair(self, label, source, destination):
         try:
             pair = validate_directory_pair(source, destination)
@@ -45,8 +105,39 @@ class LinkageMixin:
 
     # ---- 待删清单：入队、指纹与批量失效 ----
 
+    @staticmethod
+    def _queue_identity(item):
+        if not isinstance(item, dict):
+            return None
+        if item.get("key"):
+            return (item.get("kind"), item.get("key"))
+        if item.get("twin"):
+            return (item.get("kind"), item.get("twin"))
+        return None
+
+    @classmethod
+    def _dedupe_queue(cls, items):
+        seen, kept = set(), []
+        for item in items or []:
+            ident = cls._queue_identity(item)
+            if ident is not None:
+                if ident in seen:
+                    continue
+                seen.add(ident)
+            kept.append(item)
+        return kept
+
     def _queue_approval(self, item):
-        """Add an item to a versioned approval batch; every change invalidates old approval."""
+        """Add an item to a versioned approval batch; every change invalidates old approval.
+
+        同一原件（kind+key，或无 key 时 kind+twin 路径）只保留
+        一项：侦测重排与人工复核重新排队叠加时不再重复入队
+        （2026-12-21 待删清单同片两项）。"""
+        ident = self._queue_identity(item)
+        if ident is not None and any(
+                self._queue_identity(p) == ident
+                for p in self._state.get("pending_approval", [])):
+            return False
         item = dict(item)
         item.setdefault("id", uuid.uuid4().hex)
         item["queued"] = time.time()
@@ -62,7 +153,55 @@ class LinkageMixin:
         self._state["pending_approval"].append(item)
         self._audit("delete_queued", item.get("twin") or item.get("name") or item.get("hash"),
                     item.get("evidence", ""))
+        self._record_event(
+            "delete", "待删产生",
+            f"《{self._approval_item_view(item)['name']}》"
+            f" · {item.get('scene', '')}，等你批准")
         self._notify_approval_digest()
+        return True
+
+    def _record_delete_history(self, action, items, files=0,
+                               records=0, skipped=0, freed_bytes=0):
+        """待删清单每次处置（手动批准/取消/自动）落一条持久
+        记录，详情页动态区展示。只记片名与数字，不记路径/哈希。
+        调用方负责随后 _save_state 落盘（2026-12-21 教训：审计
+        写在保存之后，执行记录没落盘、页面无从确认）。"""
+        names = []
+        for item in items or []:
+            try:
+                name = self._approval_item_view(item)["name"]
+            except Exception:
+                name = str(item.get("name") or "")
+            if name and name not in names:
+                names.append(name)
+        history = self._state.setdefault("delete_history", [])
+        history.append({
+            "ts": time.time(), "action": action,
+            "names": names[:5], "count": len(items or []),
+            "files": int(files), "records": int(records),
+            "skipped": int(skipped),
+            "freed_bytes": int(freed_bytes or 0)})
+        del history[:-20]
+        label = {"approved": "待删已执行", "auto": "自动删除",
+                 "rejected": "待删已取消"}.get(action, "待删处置")
+        detail = f"《{names[0]}》" if names else ""
+        if len(names) > 1 or len(items or []) > 1:
+            detail += f" 等 {len(items or [])} 项"
+        parts = []
+        if files:
+            parts.append(f"删文件 {files} 个")
+        if records:
+            parts.append(f"清种子记录 {records} 条")
+        if skipped:
+            parts.append(f"{skipped} 项转人工复核")
+        if freed_bytes:
+            parts.append(f"腾出 {freed_bytes / 1e9:.1f} GB")
+        if action == "rejected":
+            parts.append("整批不删")
+        if parts:
+            detail = (detail + " · " if detail else "") + "，".join(parts)
+        self._record_event("delete", label, detail)
+        return detail
 
     def _approval_digest(self):
         items = self._state.get("pending_approval", [])
@@ -97,7 +236,16 @@ class LinkageMixin:
             if not self._auto_delete:
                 self._queue_approval(approval_of(item))
                 continue
-            if not execute(item):
+            if execute(item):
+                self._record_event(
+                    "delete", "自动删除",
+                    f"《{self._approval_item_view(item)['name']}》"
+                    " · 联动原件已删")
+            else:
+                self._record_event(
+                    "delete", "删除未执行",
+                    f"《{self._approval_item_view(item)['name']}》"
+                    " · 安全终核未通过，5 分钟后重试")
                 item["due"] = now + 300
                 remain.append(item)
         self._state[state_key] = remain
@@ -125,6 +273,9 @@ class LinkageMixin:
             size_part = (f"（{total_size / 1e9:.1f} GB）"
                          if total_size else "")
             text = f"《{name}》等 1 项在等你批准{size_part}，到插件页处理。"
+            warning = self._trash_warning_for_item(items[0])
+            if warning:
+                text += warning + "。"
         else:
             size_part = (f"（共 {total_size / 1e9:.1f} GB）"
                          if total_size else "")
@@ -209,6 +360,7 @@ class LinkageMixin:
                 item["approved_at"] = time.time()
             kind = item.get("kind")
             fail_reason = "安全终核未通过或动作未完成"
+            self._last_delete_fail_reason = ""
             try:
                 if kind == "adult":
                     success = self._adult_execute_delete(item, approved=True)
@@ -227,13 +379,18 @@ class LinkageMixin:
                 self._audit("approved_delete_error", item.get("id"), type(exc).__name__)
             if not success:
                 n_skip += 1
+                specific = str(getattr(
+                    self, "_last_delete_fail_reason", "") or "").strip()
+                if specific:
+                    fail_reason = specific
                 failures.append({
                     "name": self._approval_item_view(item)["name"],
                     "reason": fail_reason})
                 self._state.setdefault("legacy_pending_review", []).append({
                     "id": item.get("id") or uuid.uuid4().hex,
                     "kind": "approval_failed", "item": item,
-                    "status": "needs_review", "reason": "批准后安全终核未通过或动作未完成"})
+                    "status": "needs_review", "reason": fail_reason,
+                    "failed_at": time.time()})
                 self._audit("approved_delete_skipped", item.get("twin") or item.get("name"),
                             f"一键删除未执行：{fail_reason}；已转人工复核")
             remaining.pop(0)
@@ -256,9 +413,13 @@ class LinkageMixin:
             self._state["approval_reconfirm_required"] = True
         else:
             self._state.pop("approval_reconfirm_required", None)
-        self._save_state()
         self._audit("approval_executed", "pending_approval",
                     f"files={n_files} records={n_records} skipped={n_skip}")
+        self._record_delete_history(
+            "auto" if auto else "approved", items,
+            files=n_files, records=n_records, skipped=n_skip,
+            freed_bytes=freed_bytes)
+        self._save_state()
         if not auto:
             notify_text = (f"执行完毕：删除文件 {n_files} 个，"
                            f"清除种子记录 {n_records} 条，"
@@ -299,6 +460,10 @@ class LinkageMixin:
             detail.append(f"腾出 {result['freed_bytes'] / 1e9:.1f} GB")
         if result.get("skipped"):
             detail.append(f"{result['skipped']} 项未执行、已留置待人工复核")
+            failures = result.get("failures") or []
+            if failures:
+                detail.append(
+                    f"《{failures[0]['name']}》{failures[0]['reason']}")
         text = f"已自动处理 {done} 项"
         if detail:
             text += "：" + "，".join(detail)
@@ -516,7 +681,7 @@ class LinkageMixin:
                 self._state["tail_cleanup_pending"] = copy.deepcopy(pending)
 
     def api_status(self):
-        return {"success": True, "data": {
+        return {"success": True, "message": "", "data": {
             "pending_approval": len(self._state.get("pending_approval", [])),
             "auto_delete": self._auto_delete,
             "audit_recent": self._state.get("audit", [])[-10:],
@@ -625,6 +790,7 @@ class LinkageMixin:
             "evidence": item.get("evidence", ""),
             "reason": self._approval_reason(item),
             "scene": self._approval_scene(item),
+            "warning": self._trash_warning_for_item(item),
         }
 
     def _approval_view(self):
@@ -652,7 +818,8 @@ class LinkageMixin:
         return self._approval_view()
 
     def api_pending(self):
-        return {"success": True, "data": self._api_approval_batch()}
+        return {"success": True, "message": "",
+                "data": self._api_approval_batch()}
 
     @staticmethod
     def _approval_batch_id(confirmation, payload):
@@ -673,19 +840,20 @@ class LinkageMixin:
         batch_id = self._approval_batch_id(confirmation, payload)
         if not batch_id:
             return {"success": False,
-                    "message": "缺少清单校验值；请刷新插件页后重试。"}
+                    "message": "缺少清单校验值；请刷新插件页后重试。", "data": None}
         result = self._execute_approved_deletes(batch_id=batch_id)
         if not result.get("executed"):
             return {"success": False,
                     "message": result.get("message")
-                    or "批准未执行，请刷新插件页重新查看清单。"}
+                    or "批准未执行，请刷新插件页重新查看清单。",
+                    "data": None}
         message = (f"已执行：删除文件 {result['files']} 个，"
                    f"清除种子记录 {result['records']} 条")
         if result["skipped"]:
             message += f"，跳过并转人工复核 {result['skipped']} 项"
             for failure in result.get("failures", [])[:5]:
                 message += f"；《{failure['name']}》未执行：{failure['reason']}"
-        return {"success": True, "message": message + "。"}
+        return {"success": True, "message": message + "。", "data": None}
 
     @_serialized_state
     def _do_reject_deletes(self):
@@ -699,6 +867,8 @@ class LinkageMixin:
         reconfirm = self._state.get("approval_reconfirm_required")
         audit_existed = "audit" in self._state
         audit = copy.deepcopy(self._state.get("audit", []))
+        history_existed = "delete_history" in self._state
+        history = copy.deepcopy(self._state.get("delete_history", []))
         self._state["pending_approval"] = []
         self._state.pop("approval_reconfirm_required", None)
         now = time.time()
@@ -706,6 +876,8 @@ class LinkageMixin:
             if item.get("kind") == "adult" and item.get("key"):
                 self._state.setdefault("adult_rejected", {})[item["key"]] = now
         self._audit("approval_rejected", "pending_approval", f"用户驳回 {len(items)} 项待删，不执行")
+        if items:
+            self._record_delete_history("rejected", items)
         if not self._save_state():
             self._state["pending_approval"] = items
             if rejected_existed:
@@ -718,6 +890,10 @@ class LinkageMixin:
                 self._state["audit"] = audit
             else:
                 self._state.pop("audit", None)
+            if history_existed:
+                self._state["delete_history"] = history
+            else:
+                self._state.pop("delete_history", None)
             return 0
         return len(items)
 
@@ -726,14 +902,15 @@ class LinkageMixin:
         confirmation = self._approval_batch_id(confirmation, payload)
         if not confirmation:
             return {"success": False,
-                    "message": "缺少清单校验值；请刷新插件页后重试。"}
+                    "message": "缺少清单校验值；请刷新插件页后重试。", "data": None}
         count = self._reject_confirmed_batch(confirmation)
         if not count:
             return {"success": False,
-                    "message": "待删清单已变化、为空或取消未能保存，请刷新插件页重试。"}
+                    "message": "待删清单已变化、为空或取消未能保存，请刷新插件页重试。", "data": None}
         return {"success": True,
                 "message": f"已取消这批 {count} 项，不会删除；"
-                           "同类动作 30 天内不会再进待删清单。"}
+                           "同类动作 30 天内不会再进待删清单。",
+                "data": None}
 
     @_serialized_state
     def _reject_confirmed_batch(self, confirmation):
@@ -741,5 +918,181 @@ class LinkageMixin:
             return 0
         return self._do_reject_deletes()
 
+    # ---- 人工复核区：删除没执行成的条目，详情页可见可处理 ----
+
+    def _review_item_view(self, entry):
+        item = entry.get("item") if isinstance(entry, dict) else None
+        if not isinstance(item, dict):
+            item = {}
+        lib_dir = os.path.basename(
+            os.path.dirname(item.get("lib") or ""))
+        name = (item.get("title") or item.get("name")
+                or (lib_dir if lib_dir not in ("", ".", "/") else "")
+                or os.path.basename(item.get("twin") or "")
+                or os.path.basename(item.get("lib") or "")
+                or os.path.basename(item.get("dl") or "")
+                or entry.get("name") or "未命名条目")
+        warning = self._trash_warning_for_item(item)
+        reason = str(entry.get("reason") or "").strip()
+        if warning:
+            reason = warning
+        elif not reason:
+            reason = ("删除没有执行成，等你确认怎么处理"
+                      if entry.get("kind") == "approval_failed"
+                      else "升级时隔离的旧待办，不会自动执行")
+        stamp = (entry.get("failed_at") or item.get("queued")
+                 or item.get("detected") or entry.get("queued") or 0)
+        try:
+            stamp = float(stamp)
+        except (TypeError, ValueError):
+            stamp = 0
+        when = (time.strftime("%m-%d %H:%M", time.localtime(stamp))
+                if stamp else "")
+        return {
+            "id": entry.get("id"), "name": name, "reason": reason,
+            "warning": warning, "when": when, "failed_at": stamp,
+            "size": self._approval_item_size(item),
+            "can_requeue": item.get("kind") in ("adult", "record"),
+        }
+
+    def _review_view(self):
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            entries = copy.deepcopy(
+                self._state.get("legacy_pending_review", []))
+        else:
+            with lock:
+                entries = copy.deepcopy(
+                    self._state.get("legacy_pending_review", []))
+        view = [self._review_item_view(e) for e in entries
+                if isinstance(e, dict)]
+        return {"items": view, "count": len(view)}
+
+    def api_review(self):
+        return {"success": True, "message": "", "data": self._review_view()}
+
+    @staticmethod
+    def _review_id_from(review_id, payload):
+        if review_id:
+            return str(review_id).strip()
+        if isinstance(payload, dict):
+            return str(payload.get("review_id") or "").strip()
+        return ""
+
+    @_serialized_state
+    def _review_requeue(self, review_id):
+        """复核条目重新排队进待删清单：走既有批准流程，执行时
+        安全终核照常把关，不绕过。"""
+        entries = self._state.get("legacy_pending_review", [])
+        entry = next((e for e in entries
+                      if isinstance(e, dict)
+                      and str(e.get("id")) == review_id), None)
+        if entry is None:
+            return False, "这条复核记录已经不在了，请刷新插件页。"
+        item = entry.get("item")
+        if not isinstance(item, dict) \
+                or item.get("kind") not in ("adult", "record"):
+            return False, "这条旧待办不能重新排队，只能清除记录。"
+        pending = self._state.get("pending_approval", [])
+        duplicate = any(
+            p.get("kind") == item.get("kind")
+            and item.get("key") and p.get("key") == item.get("key")
+            for p in pending if isinstance(p, dict))
+        snapshot_review = copy.deepcopy(entries)
+        snapshot_pending = copy.deepcopy(pending)
+        self._state["legacy_pending_review"] = [
+            e for e in entries if e is not entry]
+        if duplicate:
+            if not self._save_state():
+                self._state["legacy_pending_review"] = snapshot_review
+                return False, "状态保存失败，请稍后重试。"
+            return True, "这项已经在待删清单里了，复核记录已清掉。"
+        queued = copy.deepcopy(item)
+        queued.pop("approved_digest", None)
+        queued.pop("approved_at", None)
+        queued["id"] = uuid.uuid4().hex
+        queued["reconfirmation"] = uuid.uuid4().hex
+        self._queue_approval(queued)
+        self._audit("review_requeued",
+                    queued.get("twin") or queued.get("name"),
+                    "人工复核后重新排队待删")
+        self._record_event(
+            "review", "复核重新排队",
+            f"《{self._review_item_view(entry)['name']}》"
+            " · 已回到待删清单，等你批准")
+        if not self._save_state():
+            self._state["legacy_pending_review"] = snapshot_review
+            self._state["pending_approval"] = snapshot_pending
+            return False, "状态保存失败，请稍后重试。"
+        name = self._review_item_view(entry)["name"]
+        return True, f"《{name}》已重新排队，到待删清单里批准删除。"
+
+    def api_review_requeue(self, review_id: str = "",
+                           payload: dict = None):
+        rid = self._review_id_from(review_id, payload)
+        if not rid:
+            return {"success": False,
+                    "message": "缺少复核记录标识，请刷新插件页后重试。", "data": None}
+        ok, message = self._review_requeue(rid)
+        return {"success": ok, "message": message, "data": None}
+
+    @_serialized_state
+    def _review_clear(self, review_id):
+        """清除复核记录：只删记录不删文件。两步确认——第一次
+        点只提示，120 秒内再点一次才真清。成人条目清掉后
+        30 天内不再进待删清单，与取消待删同一口径。"""
+        entries = self._state.get("legacy_pending_review", [])
+        entry = next((e for e in entries
+                      if isinstance(e, dict)
+                      and str(e.get("id")) == review_id), None)
+        if entry is None:
+            return False, "这条复核记录已经不在了，请刷新插件页。"
+        armed = getattr(self, "_review_clear_armed", None)
+        if armed is None:
+            armed = self._review_clear_armed = {}
+        now = time.time()
+        if now - float(armed.get(review_id, 0) or 0) > 120:
+            armed[review_id] = now
+            name = self._review_item_view(entry)["name"]
+            return False, (f"再点一次「清除记录」确认清掉《{name}》的"
+                           "复核记录。只删记录，不删文件；"
+                           "清掉后 30 天内不会再进待删清单。")
+        armed.pop(review_id, None)
+        snapshot_review = copy.deepcopy(entries)
+        rejected_existed = "adult_rejected" in self._state
+        snapshot_rejected = copy.deepcopy(
+            self._state.get("adult_rejected", {}))
+        self._state["legacy_pending_review"] = [
+            e for e in entries if e is not entry]
+        item = entry.get("item") if isinstance(entry.get("item"), dict) else {}
+        if item.get("kind") == "adult" and item.get("key"):
+            self._state.setdefault("adult_rejected", {})[item["key"]] = now
+        self._audit("review_cleared",
+                    item.get("twin") or item.get("name"),
+                    "用户清除人工复核记录，不删文件")
+        self._record_event(
+            "review", "复核记录已清",
+            f"《{self._review_item_view(entry)['name']}》"
+            " · 只清记录，文件没有动")
+        if not self._save_state():
+            self._state["legacy_pending_review"] = snapshot_review
+            if rejected_existed:
+                self._state["adult_rejected"] = snapshot_rejected
+            else:
+                self._state.pop("adult_rejected", None)
+            return False, "状态保存失败，请稍后重试。"
+        name = self._review_item_view(entry)["name"]
+        return True, f"《{name}》的复核记录已清掉，文件没有动。"
+
+    def api_review_clear(self, review_id: str = "",
+                         payload: dict = None):
+        rid = self._review_id_from(review_id, payload)
+        if not rid:
+            return {"success": False,
+                    "message": "缺少复核记录标识，请刷新插件页后重试。", "data": None}
+        ok, message = self._review_clear(rid)
+        return {"success": ok, "message": message, "data": None}
+
     def api_audit(self):
-        return {"success": True, "data": self._state.get("audit", [])[-100:]}
+        return {"success": True, "message": "",
+                "data": self._state.get("audit", [])[-100:]}

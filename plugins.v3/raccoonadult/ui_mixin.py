@@ -124,6 +124,16 @@ class UIMixin:
                     gap: 8px;
                     margin-top: 12px;
                 }
+                .raccoon-approval__reason {
+                    margin-top: 3px;
+                    font-size: .78rem;
+                    color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+                }
+                .raccoon-approval__itemactions {
+                    display: flex;
+                    gap: 8px;
+                    margin-top: 6px;
+                }
                 .raccoon-nums {
                     display: flex;
                     gap: 6px;
@@ -509,23 +519,15 @@ class UIMixin:
         返回 (圆点色, 动作词, 详情, 时间文案) 列表，时间河在前、
         等待类在后，最多 7 行。"""
         timed, waiting = [], []
-        recent = sorted((r for r in (st.get("adult_recent") or []) if r.get("ts")),
-                        key=lambda r: r["ts"], reverse=True)
-        if recent:
-            r0 = recent[0]
-            timed.append((r0["ts"], "pink", "成人整理",
-                          r0.get("code") or r0.get("name", "")))
-            if len(recent) > 1:
-                r1 = recent[1]
-                timed.append((r1["ts"], "pink", "成人整理",
-                              f"{r1.get('code') or r1.get('name', '')} 等 {len(recent) - 1} 部"))
-        for e in reversed(st.get("audit", [])):
-            label = {"adult_delete": "成人删片",
-                     "approval_executed": "待删执行"}.get(e.get("action"))
-            if label:
-                timed.append((e.get("ts", 0), "gray", label,
-                              e.get("target") or ""))
-                break
+        # 统一事件记录（2026-12-21）：整理/待删/执行/复核等
+        # 状态变化全部经 _record_event 入账，动态河只读这一份，
+        # 与通知同源，不再逐处拼凑。
+        colors = {"organize": "pink", "delete": "gray",
+                  "review": "amber"}
+        for e in reversed((st.get("event_log") or [])[-5:]):
+            timed.append((e.get("ts", 0),
+                          colors.get(e.get("kind"), "gray"),
+                          e.get("label", ""), e.get("detail", "")))
         timed.sort(key=lambda x: x[0], reverse=True)
         rows = [(c, a, d, self._feed_when(ts, now_ts))
                 for ts, c, a, d in timed[:5]]
@@ -585,6 +587,7 @@ class UIMixin:
         st = self._state or {}
 
         n_pending = len(st.get("pending_approval", []))
+        n_review = len(st.get("legacy_pending_review", []))
         n_waiting = len(st.get("adult_pending", []))
         n_code_conflicts = len(st.get("adult_code_conflicts") or {})
         n_scrape_failed = len(st.get("adult_scrape_failed") or {})
@@ -627,6 +630,10 @@ class UIMixin:
             hero_tone, hero_title = "warn", f"有 {n_code_conflicts} 项番号冲突，已暂停自动处理"
         elif n_pending:
             hero_tone, hero_title = "warn", f"有 {n_pending} 项等你批准"
+        elif n_review:
+            hero_tone = "warn"
+            hero_title = f"有 {n_review} 项删除没执行成，等你复核"
+            hero_note = "在下面的人工复核卡片里处理"
         elif n_failed:
             # 没整理成是事实，副标题简要说明原因（feng
             # 2026-12-17）：等配置的报数量与去向，其他原因
@@ -656,6 +663,11 @@ class UIMixin:
                     f"{top_count} 部：{top_reason}"
                     if top_count > 1 else top_reason)
             hero_note = "；".join(note_parts)
+        elif self._adult_enabled and not getattr(self, "_adult_ready", False):
+            hero_tone, hero_title = "warn", "成人整理未就绪"
+            hero_note = ("成人下载或媒体库目录还不可用，整理与联动"
+                         "删除已暂停；检查应用中心的目录授权，"
+                         "授权后重启应用")
         elif scrape_missing and n_waiting_config:
             hero_tone = "warn"
             hero_title = (f"有 {n_waiting_config} 部日系片"
@@ -807,6 +819,12 @@ class UIMixin:
                      "props": {"class": "raccoon-approval__itemhead"},
                      "content": head},
                 ]
+                note = it.get("warning") or it.get("reason") or ""
+                if note:
+                    content.append(
+                        {"component": "div",
+                         "props": {"class": "raccoon-approval__reason"},
+                         "text": note})
                 return {"component": "div",
                         "props": {"class": "raccoon-approval__item"},
                         "content": content}
@@ -840,9 +858,80 @@ class UIMixin:
                 "component": "div", "props": {"class": "raccoon-approval"},
                 "content": card_content}
 
+        # ---- 人工复核卡片：删除没执行成的条目 ----
+        review_block = None
+        if n_review:
+            review = self._review_view()
+
+            def _review_btn(text, path, review_id, variant, color=None):
+                props = {"variant": variant, "size": "small"}
+                if color:
+                    props["color"] = color
+                return {"component": "VBtn", "props": props, "text": text,
+                        "events": {"click": {
+                            "api": f"plugin/{self.__class__.__name__}{path}",
+                            "method": "post",
+                            "params": {"review_id": review_id}}}}
+
+            review_content = [
+                {"component": "div",
+                 "props": {"class": "raccoon-approval__head"},
+                 "text": f"人工复核 · {review['count']} 项删除没执行成"},
+                {"component": "div",
+                 "props": {"class": "raccoon-approval__sub"},
+                 "text": ("处理好原因后点「重新排队待删」，会回到待删"
+                          "清单等你批准；点「清除记录」只删这条记录、"
+                          "不删文件，需要点两次确认")},
+            ]
+            for it in review["items"]:
+                head = [
+                    {"component": "div",
+                     "props": {"class": "raccoon-approval__name"},
+                     "text": it["name"]},
+                ]
+                if it["size"]:
+                    head.append({"component": "span",
+                                 "props": {"class":
+                                           "raccoon-approval__size"},
+                                 "text": f"{it['size'] / 1e9:.1f} GB"})
+                if it["when"]:
+                    head.append({"component": "span",
+                                 "props": {"class":
+                                           "raccoon-approval__size"},
+                                 "text": it["when"]})
+                item_content = [
+                    {"component": "div",
+                     "props": {"class": "raccoon-approval__itemhead"},
+                     "content": head},
+                    {"component": "div",
+                     "props": {"class": "raccoon-approval__reason"},
+                     "text": it["reason"]},
+                ]
+                actions = []
+                if it["can_requeue"]:
+                    actions.append(_review_btn(
+                        "重新排队待删", "/relay_review_requeue",
+                        it["id"], "tonal", "error"))
+                actions.append(_review_btn(
+                    "清除记录", "/relay_review_clear",
+                    it["id"], "text"))
+                item_content.append(
+                    {"component": "div",
+                     "props": {"class": "raccoon-approval__itemactions"},
+                     "content": actions})
+                review_content.append(
+                    {"component": "div",
+                     "props": {"class": "raccoon-approval__item"},
+                     "content": item_content})
+            review_block = {
+                "component": "div", "props": {"class": "raccoon-approval"},
+                "content": review_content}
+
         blocks = [hero]
         if approval_block is not None:
             blocks.append(approval_block)
+        if review_block is not None:
+            blocks.append(review_block)
         blocks += [nums,
                   {"component": "div", "props": {"class": "raccoon-feed-title"},
                    "text": "最近动态"},

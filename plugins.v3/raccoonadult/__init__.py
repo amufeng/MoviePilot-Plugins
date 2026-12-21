@@ -61,7 +61,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊成人刮削"
     plugin_desc = "成人内容自动刮削入库，支持飞牛、Emby、绿联"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.1.8"
+    plugin_version = "0.1.9"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoonadult_"
@@ -469,6 +469,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 self._state_conflict = True
             defaults = (
                 ("pending_approval", []),
+                ("delete_history", []), ("event_log", []),
                 ("legacy_pending_review", []),
                 ("audit", []), ("last_approval_notify", 0),
                 ("tail_cleanup_pending", {}), ("records_kept_audit_at", {}),
@@ -512,9 +513,9 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             f"状态 {'冲突/只读安全模式' if self._state_conflict else '正常'}"
         )
         if self._state.get("legacy_pending_review"):
-            self._notify("浣熊 · 旧待办需复核",
-                         f"升级后隔离了 {len(self._state['legacy_pending_review'])} 条旧删除/审批待办；"
-                         "它们不会自动执行，请检查后重新确认。")
+            self._notify("浣熊 · 有删除没执行成",
+                         f"有 {len(self._state['legacy_pending_review'])} 项删除没执行成，"
+                         "在插件页的人工复核卡片里处理。")
         if self._enabled:
             self._start_background(self._process_tail_cleanup_pending)
         jobs_allowed = self._enabled and not self._state_conflict
@@ -644,6 +645,58 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             state["inflight_actions"] = {}
         elif not isinstance(inflight, dict):
             state["inflight_actions"] = {}
+        # 存量重复待删合并：同一原件只留一项（2026-12-21）。
+        for key in ("pending_approval", "adult_pending"):
+            queued = state.get(key)
+            if isinstance(queued, list):
+                state[key] = self._dedupe_queue(queued)
+        # 执行记录补记（2026-12-21）：delete_history 上线前的
+        # 执行只留在审计流水里，且 approval_executed 曾写在保存
+        # 之后未落盘；从审计的 adult_delete 条目补出最近记录，
+        # 让用户能在详情页确认删过什么。只补一次（键不存在时）。
+        if "delete_history" not in state:
+            history = []
+            for entry in state.get("audit", []) or []:
+                if not isinstance(entry, dict) \
+                        or entry.get("action") != "adult_delete":
+                    continue
+                name = os.path.basename(
+                    str(entry.get("target") or "").rstrip("/"))
+                freed = 0
+                match = re.search(r"（(\d+) 字节）",
+                                  str(entry.get("evidence") or ""))
+                if match:
+                    freed = int(match.group(1))
+                history.append({
+                    "ts": float(entry.get("ts") or 0),
+                    "action": "approved", "names": [name] if name else [],
+                    "count": 1, "files": 1, "records": 0,
+                    "skipped": 0, "freed_bytes": freed})
+            state["delete_history"] = history[-20:]
+        if "event_log" not in state:
+            labels = {"approved": "待删已执行", "auto": "自动删除",
+                      "rejected": "待删已取消"}
+            events = []
+            for h in state.get("delete_history", []) or []:
+                names = h.get("names") or []
+                detail = f"《{names[0]}》" if names else ""
+                parts = []
+                if h.get("files"):
+                    parts.append(f"删文件 {h['files']} 个")
+                if h.get("records"):
+                    parts.append(f"清种子记录 {h['records']} 条")
+                if h.get("skipped"):
+                    parts.append(f"{h['skipped']} 项转人工复核")
+                if h.get("freed_bytes"):
+                    parts.append(f"腾出 {h['freed_bytes'] / 1e9:.1f} GB")
+                if parts:
+                    detail = (detail + " · " if detail else "") \
+                        + "，".join(parts)
+                events.append({
+                    "ts": float(h.get("ts") or 0), "kind": "delete",
+                    "label": labels.get(h.get("action"), "待删处置"),
+                    "detail": detail})
+            state["event_log"] = events[-50:]
         state["schema_version"] = target_version
 
 
@@ -681,15 +734,31 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         return []
 
     def get_api(self) -> List[Dict[str, Any]]:
+        # 鉴权口径（2026-12-20 实证）：MP 宿主对未声明 auth 的
+        # 插件 API 默认 API 密钥认证（routes.py:
+        # auth_mode = api.pop("auth", "apikey")）；详情页按钮以
+        # 登录令牌（bearer）调用，未声明 auth=bear 的页面 POST
+        # 端点返回 401，前端把 401 当会话过期直接退出登录。
+        # 页面按钮 POST 必须声明 auth=bear；GET 只读端点保留
+        # 返回信封必须恰好三键 success/message/data：原生版前端
+        # 拦截器校验信封，缺键判 invalid-envelope 报「服务器
+        # 返回了无效响应」且吞掉 message（2026-12-21 实证）。
+        # 默认 apikey 供 REST 诊断。审计测试 test_api_auth 钉住。
         return [
             {"path": "/relay_status", "endpoint": self.api_status, "methods": ["GET"],
              "summary": "浣熊状态"},
             {"path": "/relay_pending", "endpoint": self.api_pending, "methods": ["GET"],
              "summary": "待删清单（自动删除关闭时）"},
             {"path": "/relay_approve_deletes", "endpoint": self.api_approve_deletes, "methods": ["POST"],
-             "summary": "批准执行待删清单"},
+             "auth": "bear", "summary": "批准执行待删清单"},
             {"path": "/relay_reject_deletes", "endpoint": self.api_reject_deletes, "methods": ["POST"],
-             "summary": "取消待删清单（整批不删除）"},
+             "auth": "bear", "summary": "取消待删清单（整批不删除）"},
+            {"path": "/relay_review", "endpoint": self.api_review, "methods": ["GET"],
+             "summary": "人工复核清单（删除没执行成的条目）"},
+            {"path": "/relay_review_requeue", "endpoint": self.api_review_requeue, "methods": ["POST"],
+             "auth": "bear", "summary": "人工复核条目重新排队待删"},
+            {"path": "/relay_review_clear", "endpoint": self.api_review_clear, "methods": ["POST"],
+             "auth": "bear", "summary": "清除人工复核记录（只删记录不删文件）"},
             {"path": "/relay_audit", "endpoint": self.api_audit, "methods": ["GET"],
              "summary": "审计流水（每个动作的依据与结果）"},
             {"path": "/relay_self_check", "endpoint": self.api_self_check, "methods": ["GET"],
@@ -727,7 +796,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
         if conflict_count:
             problems.append(
                 f"发现 {conflict_count} 条目录/视频番号冲突，已阻断自动处理")
-        return {"success": True, "data": {
+        return {"success": True, "message": "", "data": {
             "version": self.plugin_version,
             "enabled": bool(getattr(self, "_enabled", False)),
             "state_conflict": bool(getattr(self, "_state_conflict", False)),
@@ -802,6 +871,26 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
             self.post_message(mtype=MessageType.Plugin, title=title, text=text)
         except Exception as e:
             logger.error(f"浣熊 发送通知失败: {e}")
+
+    def _record_event(self, kind, label, detail):
+        """统一事件记录（2026-12-21 信息沟通面统一）：每个用户
+        可见的状态变化——整理入库、待删产生、批准/取消、执行
+        结果、人工复核、未就绪——都经这里入账一条，详情页动态
+        区只读这份记录渲染，通知文案与页面同源，不再各写各的、
+        只有日志没有界面。只记片名与数字，不记路径/哈希。
+        调用方负责随后 _save_state 落盘。"""
+        try:
+            log = self._state.setdefault("event_log", [])
+            now = time.time()
+            if log and log[-1].get("label") == label \
+                    and log[-1].get("detail") == detail \
+                    and now - float(log[-1].get("ts") or 0) < 60:
+                return
+            log.append({"ts": now, "kind": kind, "label": label,
+                        "detail": str(detail)[:200]})
+            del log[:-50]
+        except Exception:
+            pass
 
     def _audit(self, action: str, target, evidence: str):
         """审计流水：每个关键动作记下「做了什么 / 对谁 / 依据什么」，滚动保留最近 300 条。
