@@ -228,6 +228,26 @@ class UIMixin:
                     overflow: hidden;
                     text-overflow: ellipsis;
                 }
+                /* ---- 分类截断展开（v0.1.0.8）：每类默认 5 条，
+                   其余进折叠面板，标题行报总数 ---- */
+                .raccoonlinkclean-expand {
+                    margin-top: 6px;
+                }
+                .raccoonlinkclean-expand .v-expansion-panel {
+                    background: transparent;
+                    box-shadow: none;
+                }
+                .raccoonlinkclean-expand .v-expansion-panel-title {
+                    min-height: 36px;
+                    padding: 6px 2px;
+                    font-size: .8rem;
+                    font-weight: 600;
+                    color: rgba(var(--v-theme-on-surface),
+                                var(--v-medium-emphasis-opacity));
+                }
+                .raccoonlinkclean-expand .v-expansion-panel-text__wrapper {
+                    padding: 0 2px 4px;
+                }
                 .raccoonlinkclean-feed-title {
                     margin-top: 18px;
                     font-size: .72rem;
@@ -340,6 +360,39 @@ class UIMixin:
     }
     # 巡逻条目渲染上限：超出部分只报总数，不把整页撑爆。
     _PATROL_RENDER_LIMIT = 50
+    # 详情页每类记录默认显示条数（feng 2026-12-24 定）：超出
+    # 部分进折叠面板点击展开，类别标题报总条数；条数不超过
+    # 上限的类别不出现展开控件。截断只截条目列表，操作按钮
+    # 一律留在折叠层外保持可见。
+    _PAGE_SHOW_LIMIT = 5
+
+    @classmethod
+    def _truncated_nodes(cls, nodes, total=None, unit="项"):
+        """条目节点列表截断：前 _PAGE_SHOW_LIMIT 条平铺，其余
+        包进 VExpansionPanels 折叠层（MP 详情页渲染器支持，
+        autosubv2 / libraryintegrity 等插件同款节点结构）。
+        total 为类别总条数（渲染有上限时大于 len(nodes)），
+        展开标题如实报「展开其余 N 项（共 M 项）」。"""
+        nodes = list(nodes)
+        if len(nodes) <= cls._PAGE_SHOW_LIMIT:
+            return nodes
+        rest = nodes[cls._PAGE_SHOW_LIMIT:]
+        total = total if isinstance(total, int) and total >= len(nodes) \
+            else len(nodes)
+        panel = {
+            "component": "VExpansionPanels",
+            "props": {"multiple": True,
+                      "class": "raccoonlinkclean-expand"},
+            "content": [{
+                "component": "VExpansionPanel",
+                "content": [
+                    {"component": "VExpansionPanelTitle",
+                     "text": (f"展开其余 {len(rest)} {unit}"
+                              f"（共 {total} {unit}）")},
+                    {"component": "VExpansionPanelText",
+                     "content": rest},
+                ]}]}
+        return nodes[:cls._PAGE_SHOW_LIMIT] + [panel]
 
     @classmethod
     def _patrol_label(cls, code):
@@ -528,6 +581,14 @@ class UIMixin:
             row(col([sw("auto_delete", "自动删除")], md=3),
                 col([sw("linkage_recycle_enabled",
                         "联动删除走回收桶")], md=4)),
+            row(col([tf("linkage_burst_max_per_lane",
+                        "批量消失熔断：单轮入队上限", type_="number")], md=3),
+                col([tf("linkage_burst_ratio_percent",
+                        "批量消失熔断：占账本比例（%）", type_="number")], md=3),
+                col([tf("linkage_burst_max_per_parent",
+                        "批量消失熔断：同目录消失上限", type_="number")], md=3),
+                col([tf("linkage_execute_max_per_tick",
+                        "联动执行每轮上限", type_="number")], md=3)),
             # 巡逻清理：开关按类别独立；部分缺失只报告、重复任务保留
             # 人工处理，两个开关显示为禁用，避免误以为可自动清理。
             title("巡逻清理"),
@@ -609,6 +670,10 @@ class UIMixin:
             "linkage_recycle_enabled": False,
             "sync_delete_enabled": True, "sweep_enabled": True,
             "delete_delay_minutes": 60,
+            "linkage_burst_max_per_lane": 20,
+            "linkage_burst_ratio_percent": 10,
+            "linkage_burst_max_per_parent": 5,
+            "linkage_execute_max_per_tick": 20,
             "music_enabled": False,
             "adult_directory": "",
             "adult_enabled": False,
@@ -691,27 +756,21 @@ class UIMixin:
         return time.strftime("%m-%d %H:%M", lt)
 
     def _feed_items(self, st, now_ts):
-        """最近动态（A 案）：各功能的最新动静合成一条时间河。
-        返回 (圆点色, 动作词, 详情, 时间文案) 列表，时间河在前、
-        等待类在后，最多 7 行。"""
-        timed, waiting = [], []
-        for e in reversed(st.get("audit", [])):
-            label = {"adult_delete": "成人删片", "music_delete": "删歌联动",
-                     "approval_executed": "删片联动"}.get(e.get("action"))
-            if label:
-                timed.append((e.get("ts", 0), "gray", label,
-                              e.get("target") or ""))
-                break
-        verified = len(st.get("verified_ok", {}))
-        if verified:
-            for e in reversed(st.get("audit", [])):
-                if e.get("action") in ("records_kept", "sweep_verified_ok"):
-                    timed.append((e.get("ts", 0), "green", "清死种",
-                                  f"校验完好豁免 {verified} 条"))
-                    break
-        timed.sort(key=lambda x: x[0], reverse=True)
-        rows = [(c, a, d, self._feed_when(ts, now_ts))
-                for ts, c, a, d in timed[:5]]
+        """最近动态（2026-12-21 信息沟通面统一，与 RaccoonAdult
+        同模型）：只读统一事件记录 event_log 渲染最近 5 条，
+        不再从审计流水拼凑（旧实现只取一条审计、详情还是
+        文件路径，用户无从确认删过什么）。等待类状态行在后。"""
+        colors = {"delete": "gray", "patrol": "amber",
+                  "sweep": "green", "review": "brown"}
+        rows = []
+        for e in reversed((st.get("event_log") or [])[-5:]):
+            if not isinstance(e, dict):
+                continue
+            rows.append((colors.get(e.get("kind"), "gray"),
+                         e.get("label") or "动态",
+                         e.get("detail") or "",
+                         self._feed_when(e.get("ts", 0), now_ts)))
+        waiting = []
         n_waiting = len(st.get("operation_pending", []))
         if n_waiting:
             waiting.append(("amber", "待删除",
@@ -778,6 +837,11 @@ class UIMixin:
             hero_note = ("有目录路径校验没通过，相关功能已暂停；"
                          "去「设定 - 目录」核对所选目录是否还存在、"
                          "路径是否正确，再回设置页重新选一次")
+        elif st.get("linkage_frozen_lanes"):
+            hero_tone, hero_title = "warn", "联动删除已熔断"
+            hero_note = ("一批文件同时消失，疑似整目录搬移，已冻结"
+                         "入队不删任何文件；核对目录后点下方"
+                         "「恢复联动」")
         elif patrol_recovery_required:
             hero_tone, hero_title = "warn", "巡逻执行待人工复核"
             hero_note = ("上次巡逻执行没有完整收尾；看下面的人工复核"
@@ -842,8 +906,9 @@ class UIMixin:
                 ]}
 
         # ---- 第三块：最近动态 ----
+        feed_items = self._feed_items(st, now_ts)
         feed_nodes = []
-        for color, act, detail, when in self._feed_items(st, now_ts):
+        for color, act, detail, when in feed_items:
             feed_nodes.append(
                 {"component": "div", "props": {"class": "raccoonlinkclean-feed__row"},
                  "content": [
@@ -1068,8 +1133,11 @@ class UIMixin:
                               "整批执行，删了不能恢复；点「取消」"
                               "整批不删")},
                 ]
-                for it in view["items"]:
-                    card_content.append(_item_node(it))
+                # 条目默认显示 5 项、其余折叠展开；一键删除 /
+                # 取消按钮在折叠层外，始终可见。
+                card_content += self._truncated_nodes(
+                    [_item_node(it) for it in view["items"]],
+                    total=view["count"])
                 card_content.append(
                     {"component": "div",
                      "props": {"class": "raccoonlinkclean-approval__actions"},
@@ -1097,16 +1165,19 @@ class UIMixin:
                                    if key != "waiting") or "没有分类异常"
             if waiting_count:
                 count_text += f"；等待中 {waiting_count} 项"
+            items = patrol_report.get("items", [])
             patrol_content = [
                 {"component": "div",
                  "props": {"class": "raccoonlinkclean-patrol__title"},
-                 "text": ("巡逻分类 · 试运行" if patrol_report.get("mode") == "试运行"
-                          else "巡逻分类")},
+                 "text": (f"巡逻分类 · {len(items)} 项"
+                          + (" · 试运行"
+                             if patrol_report.get("mode") == "试运行"
+                             else ""))},
                 {"component": "div", "props": {"class": "raccoonlinkclean-patrol__meta"},
                  "text": count_text},
             ]
-            items = patrol_report.get("items", [])
             if items:
+                item_nodes = []
                 for item in items[:self._PATROL_RENDER_LIMIT]:
                     categories = [self._patrol_label(value)
                                   for value in item.get("categories", [])]
@@ -1117,7 +1188,7 @@ class UIMixin:
                     if due_values:
                         due = min(due_values)
                         detail += f" · 等待至 {time.strftime('%m-%d %H:%M', time.localtime(due))}"
-                    patrol_content.append({
+                    item_nodes.append({
                         "component": "div",
                         "props": {"class": "raccoonlinkclean-patrol__item"},
                         "content": [
@@ -1130,11 +1201,13 @@ class UIMixin:
                                       f"缺失 {item.get('missing_files', 0)} 个，"
                                       f"大小不符 {item.get('size_mismatch_files', 0)} 个")},
                         ]})
+                patrol_content += self._truncated_nodes(
+                    item_nodes, total=len(items))
                 if len(items) > self._PATROL_RENDER_LIMIT:
                     patrol_content.append({
                         "component": "div",
                         "props": {"class": "raccoonlinkclean-patrol__meta"},
-                        "text": (f"共 {len(items)} 项，仅显示前 "
+                        "text": (f"共 {len(items)} 项，展开后显示前 "
                                  f"{self._PATROL_RENDER_LIMIT} 项")})
             else:
                 patrol_content.append({"component": "div",
@@ -1147,6 +1220,84 @@ class UIMixin:
         # events 只在详情页接（配置表单渲染器不接 events，表单
         # 保持纯字段）；点击走 api_patrol_recover_inflight 的
         # confirm=True 人工确认通道，无标记时整块不渲染。
+        if st.get("linkage_frozen_lanes"):
+            frozen = st.get("linkage_frozen_lanes") or {}
+            lane_labels = {"video": "视频", "music": "音乐", "adult": "成人"}
+            frozen_text = "；".join(
+                f"{lane_labels.get(lane, lane)}联动："
+                f"{(info or {}).get('reason', '批量消失')}"
+                for lane, info in sorted(frozen.items()))
+            # 触发清单与熔断时刻（本地时间）直接摆在卡片上，
+            # 用户不用翻状态存档就能核对是哪一批文件消失。
+            # 清单功能上线前的旧熔断记录没有 items，如实说明。
+            frozen_detail = []
+            for lane, info in sorted(frozen.items()):
+                info = info or {}
+                label = lane_labels.get(lane, lane)
+                ts = info.get("ts")
+                when = (time.strftime("%m-%d %H:%M", time.localtime(ts))
+                        if isinstance(ts, (int, float)) and ts else "")
+                items = [item for item in (info.get("items") or [])
+                         if isinstance(item, dict)]
+                if items:
+                    total = info.get("count") or len(items)
+                    frozen_detail.append({
+                        "component": "div",
+                        "props": {"class": "raccoonlinkclean-patrol__meta"},
+                        "text": (f"{label}联动{(' ' + when) if when else ''}"
+                                 f"触发，消失共 {total} 项：")})
+                    # 触发清单默认显示 5 项、其余折叠展开；
+                    # 恢复按钮在折叠层外始终可见。记录上限
+                    # 100 项，超出部分只报总数。
+                    name_nodes = [{
+                        "component": "div",
+                        "props": {"class": "raccoonlinkclean-patrol__item"},
+                        "text": (f"《{item.get('title') or item.get('file') or ''}》"
+                                 + (f" {item['file']}"
+                                    if item.get("file")
+                                    and item["file"] not in
+                                    (item.get("title") or "")
+                                    else ""))}
+                        for item in items]
+                    frozen_detail += self._truncated_nodes(
+                        name_nodes, total=total)
+                    if total > len(items):
+                        frozen_detail.append({
+                            "component": "div",
+                            "props": {"class":
+                                      "raccoonlinkclean-patrol__meta"},
+                            "text": (f"共 {total} 项，清单记录前 "
+                                     f"{len(items)} 项")})
+                else:
+                    frozen_detail.append({
+                        "component": "div",
+                        "props": {"class": "raccoonlinkclean-patrol__meta"},
+                        "text": (f"{label}联动{(' ' + when) if when else ''}"
+                                 "触发，这次熔断发生在触发清单记录功能"
+                                 "上线之前，消失的是哪些文件没有记录")})
+            blocks.append({"component": "div",
+                           "props": {"class": "raccoonlinkclean-patrol"},
+                           "content": [
+                {"component": "div",
+                 "props": {"class": "raccoonlinkclean-patrol__title"},
+                 "text": "联动删除已熔断"},
+                {"component": "div",
+                 "props": {"class": "raccoonlinkclean-patrol__meta"},
+                 "text": (frozen_text + "。疑似整目录搬移而非真删除，"
+                          "已冻结入队、没有删除任何文件。核对目录"
+                          "无误后点下面按钮恢复联动。")},
+                *frozen_detail,
+                {"component": "div",
+                 "props": {"class": "raccoonlinkclean-patrol__actions"},
+                 "content": [
+                     {"component": "VBtn",
+                      "props": {"color": "warning", "variant": "flat"},
+                      "text": "恢复联动",
+                      "events": {"click": {"api":
+                          f"plugin/{self.__class__.__name__}/relay_linkage_unfreeze",
+                          "method": "post",
+                          "params": {"confirm": True}}}}]},
+            ]})
         if patrol_recovery_required:
             blocks.append({"component": "div",
                            "props": {"class": "raccoonlinkclean-patrol"},
@@ -1177,29 +1328,39 @@ class UIMixin:
                                              or (plan_view.get("orphan_summary", {}).get("empty_dir_count", 0))):
             plan_content = [
                 {"component": "div", "props": {"class": "raccoonlinkclean-patrol__title"},
-                 "text": ("巡逻计划预览 · 试运行" if plan_view.get("dry_run")
+                 "text": (f"巡逻计划预览 · {len(plan_view.get('items', []))} 项 · 试运行"
+                          if plan_view.get("dry_run")
                           else f"待删计划 · {len(plan_view.get('items', []))} 项")},
             ]
             if not plan_view.get("config_valid", True):
-                for error in plan_view.get("config_errors", []):
-                    line = error.get("line", 0)
-                    plan_content.append({"component": "div",
-                                         "props": {"class": "raccoonlinkclean-patrol__item"},
-                                         "text": (f"站点规则第 {line} 行有误："
-                                                  f"{self._patrol_user_text(error.get('message') or '规则无效')}；"
-                                                  "本计划已停止处理")})
+                config_errors = plan_view.get("config_errors", []) or []
+                plan_content += self._truncated_nodes([
+                    {"component": "div",
+                     "props": {"class": "raccoonlinkclean-patrol__item"},
+                     "text": (f"站点规则第 {error.get('line', 0)} 行有误："
+                              f"{self._patrol_user_text(error.get('message') or '规则无效')}；"
+                              "本计划已停止处理")}
+                    for error in config_errors],
+                    total=len(config_errors), unit="条")
             plan_warnings = plan_view.get("warnings", []) or []
-            for warning in plan_warnings[:self._PATROL_RENDER_LIMIT]:
-                plan_content.append({"component": "div",
-                                     "props": {"class": "raccoonlinkclean-patrol__item"},
-                                     "text": (f"{warning.get('name', '巡逻项目')} · "
-                                              f"{self._patrol_user_text(warning.get('message') or '本项受到保护，未进入待删计划')}")})
+            if plan_warnings:
+                plan_content.append({
+                    "component": "div",
+                    "props": {"class": "raccoonlinkclean-patrol__meta"},
+                    "text": f"保护提示 · {len(plan_warnings)} 条"})
+            plan_content += self._truncated_nodes([
+                {"component": "div",
+                 "props": {"class": "raccoonlinkclean-patrol__item"},
+                 "text": (f"{warning.get('name', '巡逻项目')} · "
+                          f"{self._patrol_user_text(warning.get('message') or '本项受到保护，未进入待删计划')}")}
+                for warning in plan_warnings[:self._PATROL_RENDER_LIMIT]],
+                total=len(plan_warnings), unit="条")
             if len(plan_warnings) > self._PATROL_RENDER_LIMIT:
                 plan_content.append({
                     "component": "div",
                     "props": {"class": "raccoonlinkclean-patrol__meta"},
                     "text": (f"保护提示共 {len(plan_warnings)} 条，"
-                             f"仅显示前 {self._PATROL_RENDER_LIMIT} 条")})
+                             f"展开后显示前 {self._PATROL_RENDER_LIMIT} 条")})
             if plan_view.get("config_valid", True):
                 impact = plan_view.get("impact", {})
                 plan_content.append({
@@ -1241,13 +1402,18 @@ class UIMixin:
                 has_permanent = any(
                     _selected_action(item) == "permanent_delete"
                     for item in plan_items)
+                # 条目默认显示 5 项、其余折叠展开（分类头随
+                # 条目走，不单独计数）；确认执行 / 取消计划
+                # 按钮在折叠层外始终可见。
+                entry_nodes = []
                 last_category = None
                 for item in plan_items[:self._PATROL_RENDER_LIMIT]:
                     category = self._patrol_label(item.get("category"))
+                    entry = []
                     if category != last_category:
-                        plan_content.append({"component": "div",
-                                             "props": {"class": "raccoonlinkclean-patrol__meta"},
-                                             "text": f"分类：{category}"})
+                        entry.append({"component": "div",
+                                      "props": {"class": "raccoonlinkclean-patrol__meta"},
+                                      "text": f"分类：{category}"})
                         last_category = category
                     selected = _selected_action(item)
                     default_action = item.get("system_default_action")
@@ -1297,14 +1463,18 @@ class UIMixin:
                         item_content.append({"component": "div",
                                              "props": {"class": "raccoonlinkclean-patrol__actions"},
                                              "content": action_buttons})
-                    plan_content.append({"component": "div",
-                                         "props": {"class": "raccoonlinkclean-patrol__item"},
-                                         "content": item_content})
+                    entry.append({"component": "div",
+                                  "props": {"class": "raccoonlinkclean-patrol__item"},
+                                  "content": item_content})
+                    entry_nodes.append({"component": "div",
+                                        "content": entry})
+                plan_content += self._truncated_nodes(
+                    entry_nodes, total=len(plan_items))
                 if len(plan_items) > self._PATROL_RENDER_LIMIT:
                     plan_content.append({
                         "component": "div",
                         "props": {"class": "raccoonlinkclean-patrol__meta"},
-                        "text": (f"待删计划共 {len(plan_items)} 项，仅显示前 "
+                        "text": (f"待删计划共 {len(plan_items)} 项，展开后显示前 "
                                  f"{self._PATROL_RENDER_LIMIT} 项；"
                                  "其余项目按各自默认动作处理，"
                                  "确认前请留意总数")})
@@ -1338,23 +1508,34 @@ class UIMixin:
             action_labels = self._PATROL_ACTION_LABELS
             history_content = [{"component": "div",
                                 "props": {"class": "raccoonlinkclean-patrol__title"},
-                                "text": "巡逻处理历史"}]
+                                "text": f"巡逻处理历史 · {len(history)} 条"}]
+            history_nodes = []
             for entry in reversed(history[-20:]):
                 when = entry.get("completed_at")
                 time_text = (time.strftime("%m-%d %H:%M", time.localtime(when))
                              if isinstance(when, (int, float)) else "时间未知")
-                history_content.append({"component": "div",
-                                        "props": {"class": "raccoonlinkclean-patrol__item"},
-                                        "text": (f"{entry.get('name') or '未知种子'} · "
-                                                 f"{action_labels.get(entry.get('action'), '处理完成')} · "
-                                                 f"{self._gb_text(entry.get('bytes', 0))} · {time_text}")})
+                history_nodes.append({"component": "div",
+                                      "props": {"class": "raccoonlinkclean-patrol__item"},
+                                      "text": (f"{entry.get('name') or '未知种子'} · "
+                                               f"{action_labels.get(entry.get('action'), '处理完成')} · "
+                                               f"{self._gb_text(entry.get('bytes', 0))} · {time_text}")})
+            history_content += self._truncated_nodes(
+                history_nodes, total=len(history), unit="条")
+            if len(history) > 20:
+                history_content.append({
+                    "component": "div",
+                    "props": {"class": "raccoonlinkclean-patrol__meta"},
+                    "text": f"共 {len(history)} 条，展开后显示最近 20 条"})
             blocks.append({"component": "div",
                            "props": {"class": "raccoonlinkclean-patrol"},
                            "content": history_content})
         blocks += [nums,
                   {"component": "div", "props": {"class": "raccoonlinkclean-feed-title"},
-                   "text": "最近动态"},
-                  {"component": "div", "content": feed_nodes},
+                   "text": (f"最近动态 · {len(feed_items)} 条"
+                            if feed_items else "最近动态")},
+                  {"component": "div",
+                   "content": self._truncated_nodes(
+                       feed_nodes, total=len(feed_items), unit="条")},
                   {"component": "div", "props": {"class": "raccoonlinkclean-feed-title"},
                    "text": "它管什么"},
                   {"component": "div", "content": about_nodes}]

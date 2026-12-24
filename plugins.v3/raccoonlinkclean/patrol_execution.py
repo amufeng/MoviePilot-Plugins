@@ -1297,7 +1297,7 @@ class PatrolExecutionMixin:
         public["empty_dirs"] = [{"name": os.path.basename(item.get("path", "")),
                                  "category": item.get("category")}
                                 for item in report.get("empty_dirs", [])]
-        return {"success": True, "data": public}
+        return {"success": True, "message": "", "data": public}
 
     def _collect_patrol_plan_input(self, deadline=None):
         # Shallow list copies: capture shallow-copies each row and
@@ -1482,6 +1482,10 @@ class PatrolExecutionMixin:
         if (saved and pending.get("status") != "config_error"
                 and new_count and new_count > old_count
                 and getattr(self, "_notify_enabled", False)):
+            self._record_event(
+                "patrol", "巡逻待确认",
+                f"新增 {new_count - old_count} 项，共 {new_count} 项等你确认")
+            self._save_state()
             self._notify("浣熊 · 巡逻待确认",
                          f"新增 {new_count - old_count} 项巡逻待确认；"
                          "请打开插件详情查看原因与处理方式。")
@@ -1709,39 +1713,47 @@ class PatrolExecutionMixin:
 
     def api_patrol_pending(self):
         pending = self._ensure_patrol_plan()
-        return {"success": True, "data": self._public_patrol_plan(
-            {"pending": pending})}
+        return {"success": True, "message": "",
+                "data": self._public_patrol_plan({"pending": pending})}
 
     def api_patrol_select_action(self, item_id: str = "", action: str = "",
                                  confirmation: str = ""):
         result = self._plan_action(confirmation, item_id, action)
-        if not result.get("success"):
-            return result
-        return result
+        # _plan_action 内部结果只有 success+message 或
+        # success+data 两键，API 边界补齐三键信封。
+        return {"success": bool(result.get("success")),
+                "message": result.get("message") or "",
+                "data": result.get("data")}
 
     def api_patrol_reject_plan(self, confirmation: str = ""):
         if getattr(self, "_dry_run", True) or not self._side_effects_allowed():
-            return {"success": False, "message": "试运行或安全保护状态下不能修改待删计划"}
+            return {"success": False, "message": "试运行或安全保护状态下不能修改待删计划",
+                    "data": None}
         state = self._load_patrol_plan_state()
         pending = state.get("pending")
         if not isinstance(pending, dict) or pending.get("confirmation") != confirmation:
-            return {"success": False, "message": "待删计划已变化，请刷新页面"}
+            return {"success": False, "message": "待删计划已变化，请刷新页面",
+                    "data": None}
         # Rejecting the pending plan never clears an inflight /
         # recovery_required marker; that needs the recovery entry.
         state["pending"] = None
         if not self._save_patrol_plan_state(state):
-            return {"success": False, "message": "取消待删计划失败"}
-        return {"success": True, "message": "待删计划已取消；没有执行删除"}
+            return {"success": False, "message": "取消待删计划失败", "data": None}
+        return {"success": True, "message": "待删计划已取消；没有执行删除",
+                "data": None}
 
     def api_patrol_approve_plan(self, confirmation: str = ""):
         if getattr(self, "_dry_run", True) or not self._side_effects_allowed():
-            return {"success": False, "message": "试运行或安全保护状态下不能执行待删计划"}
+            return {"success": False, "message": "试运行或安全保护状态下不能执行待删计划",
+                    "data": None}
         state = self._load_patrol_plan_state()
         pending = state.get("pending")
         if state.get("inflight"):
-            return {"success": False, "message": "上一批计划有未完成动作，需要先人工复核"}
+            return {"success": False, "message": "上一批计划有未完成动作，需要先人工复核",
+                    "data": None}
         if not isinstance(pending, dict) or pending.get("confirmation") != confirmation:
-            return {"success": False, "message": "待删计划已变化，请刷新页面重新确认"}
+            return {"success": False, "message": "待删计划已变化，请刷新页面重新确认",
+                    "data": None}
         plan = pending.get("plan", {})
         result = self._execute_patrol_plan(plan, auto=False,
                                            stored_state=state, pending=pending)
@@ -1756,7 +1768,13 @@ class PatrolExecutionMixin:
             # remaining items are what the user sees and re-approves.
             self._run_patrol_cycle(now=time.time())
             self._stage2_refresh_manual_plan(persist=True)
-        return result
+        # _execute_patrol_plan 内部结果带 executed/results 等
+        # 额外键（内部调用方与测试依赖），API 边界收进 data，
+        # 信封恰好三键。
+        return {"success": bool(result.get("success")),
+                "message": result.get("message") or "",
+                "data": {key: value for key, value in result.items()
+                         if key not in ("success", "message")}}
 
     def _execute_patrol_plan(self, plan, auto=False, stored_state=None, pending=None):
         """Execute a plan item by item.
@@ -1840,7 +1858,12 @@ class PatrolExecutionMixin:
         self._forget_executed_orphans(results)
         if results:
             message = self._patrol_execution_notice(results)
-            if message:
+            done = sum(1 for r in results if r.get("success"))
+            self._record_event(
+                "patrol", "巡逻已处理",
+                (message or f"执行 {done}/{len(results)} 项")[:200])
+            self._save_state()
+            if message and not auto:
                 self._notify("浣熊 · 巡逻处理", message)
         public_results = []
         for result in results:

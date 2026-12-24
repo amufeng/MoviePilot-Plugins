@@ -6,8 +6,10 @@ shared actor-avatar pool and verified image writes
 (split from adult_mixin in v0.9.75 — pure code
 motion).
 """
+import hashlib
 import os
 import re
+import time
 import shutil
 import subprocess
 import tempfile
@@ -614,6 +616,22 @@ class AdultCoverMixin:
         faces = detect_faces(data)
         return None if faces is None else bool(faces)
 
+    @staticmethod
+    def _adult_image_size(data):
+        try:
+            import io
+
+            from PIL import Image
+            with Image.open(io.BytesIO(data)) as image:
+                return list(image.size)
+        except Exception:
+            return None
+
+    @classmethod
+    def _adult_is_landscape(cls, data):
+        size = cls._adult_image_size(data)
+        return bool(size) and size[0] > size[1] * 1.05
+
     def _adult_preview_poster(self, previews, code):
         """A poster built from the first preview still that shows
         a detectable face, or None.
@@ -791,6 +809,30 @@ class AdultCoverMixin:
             winner = None
             for tag, crop_bytes in _candidates():
                 faces = detect_faces(crop_bytes)
+                if faces is None and self._adult_is_landscape(
+                        crop_bytes):
+                    # Detector unavailable is "no information",
+                    # not "no faces" (092415_159 recurrence,
+                    # 2026-12-22: the fnOS-native MoviePilot venv
+                    # carries no onnxruntime, so detect_faces
+                    # returned None, the proportion face gate
+                    # below skipped on the falsy value, and the
+                    # faceless right-half crop shipped again).
+                    # Every landscape crop kind — prop, panel,
+                    # wrap, centre — is face-gated, so with no
+                    # detector none of them may ship blind: the
+                    # source goes out whole as "original" (a
+                    # fallback source, so the poster retry
+                    # upgrades it once detection works again).
+                    detail = {"source_size": self._adult_image_size(
+                        crop_bytes), "window": None,
+                        "reason": "detector_unavailable"}
+                    self._note_route("crop:" + tag,
+                                     "detector_unavailable",
+                                     crop_bytes, **detail)
+                    winner = (tag, crop_bytes, crop_bytes,
+                              "original", detail, faces)
+                    break
                 poster_try, detail = self._adult_proportion_poster(crop_bytes)
                 self._note_route("prop:" + tag, detail["reason"],
                                  crop_bytes, **detail)
@@ -1371,6 +1413,27 @@ class AdultCoverMixin:
         self._cover_chain = []
         self._note_route("ave", "ok", jacket)
         faces = detect_faces(jacket)
+        if faces is None and self._adult_is_landscape(jacket):
+            # Same detector-unavailable rule as the main
+            # pipeline: no blind landscape crop. The jacket
+            # ships whole as "original" so the poster retry
+            # can upgrade it once detection works again.
+            detail = {"source_size": self._adult_image_size(jacket),
+                      "window": None,
+                      "reason": "detector_unavailable"}
+            self._note_route("ave", "detector_unavailable",
+                             jacket, **detail)
+            self._last_cover_detail = {
+                "chain": self._cover_chain, "kind": "original",
+                **detail}
+            for stem in stems:
+                self._adult_write_image(stem + "-poster.jpg", jacket)
+                self._adult_write_image(stem + ".jpg", jacket)
+            if stems:
+                self._adult_alias_profile_images(
+                    os.path.dirname(stems[0]),
+                    os.path.basename(stems[0]))
+            return "original"
         poster, kind, detail = build_poster_detail(jacket, code, faces)
         backdrop = jacket
         source = "ave"
@@ -1686,7 +1749,56 @@ class AdultCoverMixin:
             return None
         return frame, frame, bool(faces)
 
-    def _adult_extract_frame(self, ffmpeg, ffprobe, video):
+    @staticmethod
+    def _adult_poster_hash(data):
+        return hashlib.md5(data).hexdigest() if data else None
+
+    def _adult_library_posters(self):
+        """{poster md5: [entry lib dirs]} across the adult
+        library — the uniqueness index every frame poster is
+        checked against (feng 2026-12-22: 特莱莎与 lyainevan
+        整包海报一模一样。根因不是串图：整包里最大的一部
+        《推特[特莱莎]合集》与独立入库的特莱莎是同一份
+        内容，确定性抽帧在同一时间点选了同一帧。海报必须
+        每部各自不同，抽帧落盘前先避开库里已有的海报）。"""
+        index = {}
+        root = getattr(self, "_adult_library_root", "") or ""
+        if not root or not os.path.isdir(root):
+            return index
+        for base, dirs, filenames in os.walk(root):
+            depth = os.path.relpath(base, root).count(os.sep)
+            if depth >= 2:
+                dirs[:] = []
+            if os.path.basename(base) == ".actors":
+                dirs[:] = []
+                continue
+            for filename in filenames:
+                if filename != "poster.jpg" \
+                        and not filename.endswith("-poster.jpg"):
+                    continue
+                path = os.path.join(base, filename)
+                try:
+                    with open(path, "rb") as fh:
+                        digest = hashlib.md5(fh.read()).hexdigest()
+                except OSError:
+                    continue
+                dirs_for = index.setdefault(digest, [])
+                if base not in dirs_for:
+                    dirs_for.append(base)
+        return index
+
+    def _adult_poster_avoid_hashes(self, lib_dir=None):
+        """Hashes of OTHER entries' posters — a new frame
+        poster must not land byte-identical to any of them."""
+        avoid = set()
+        own = os.path.normpath(lib_dir) if lib_dir else None
+        for digest, dirs_for in self._adult_library_posters().items():
+            if any(os.path.normpath(d) != own for d in dirs_for):
+                avoid.add(digest)
+        return avoid
+
+    def _adult_extract_frame(self, ffmpeg, ffprobe, video,
+                             avoid_hashes=frozenset()):
         """(frame, has_face) of one programme frame, or None.
 
         ``has_face`` records whether the winning candidate was
@@ -1712,7 +1824,7 @@ class AdultCoverMixin:
         duration = self._adult_probe_duration(ffprobe, video) \
             if ffprobe else None
         probes = []  # (ts, probe bytes, mean luma), candidate order
-        face_hit = None  # (ts, normalised faces) of the first hit
+        face_hits = []  # [(ts, normalised faces)], candidate order
         with tempfile.TemporaryDirectory(
                 prefix="raccoon-frame-") as tmp:
             for index, ts in enumerate(
@@ -1729,35 +1841,46 @@ class AdultCoverMixin:
                 probes.append((ts, data, self._frame_mean_luma(data)))
                 normalised = self._frame_probe_faces(data)
                 if normalised:
-                    face_hit = (ts, normalised)
-                    break
+                    face_hits.append((ts, normalised))
+                    if not avoid_hashes:
+                        break
             if not probes:
                 return None
-            if face_hit is not None:
-                chosen, normalised = face_hit
-            else:
-                normalised = None
-                chosen = next(
-                    (ts for ts, _data, luma in probes
-                     if luma is not None
-                     and luma >= self._FRAME_NEAR_BLACK_LUMA),
-                    probes[0][0])
-            data = None
-            full = os.path.join(tmp, "frame.jpg")
-            if self._adult_grab_frame(ffmpeg, video, chosen, full):
-                try:
-                    with open(full, "rb") as fh:
-                        data = fh.read()
-                except OSError:
-                    data = None
-            if data is None:
-                for ts, probe_data, _luma in probes:
-                    if ts == chosen:
-                        data = probe_data
-                        break
-                else:
-                    data = probes[0][1]
-            return data, normalised is not None
+            # Ranked winners: face hits in candidate order, then
+            # the brightness rule over the rest. With avoid_hashes
+            # (posters other entries already carry) each ranked
+            # candidate is grabbed full-size and checked; a
+            # byte-identical frame yields to the next candidate
+            # so two entries never share one poster — the same
+            # content filed twice still gets two different frames.
+            ranked = [(ts, faces) for ts, faces in face_hits]
+            face_ts = {ts for ts, _faces in face_hits}
+            bright = [ts for ts, _data, luma in probes
+                      if ts not in face_ts and luma is not None
+                      and luma >= self._FRAME_NEAR_BLACK_LUMA]
+            ranked += [(ts, None) for ts in bright]
+            ranked += [(ts, None) for ts, _data, _luma in probes
+                       if ts not in face_ts and ts not in bright]
+            for chosen, normalised in ranked:
+                data = None
+                full = os.path.join(tmp, "frame.jpg")
+                if self._adult_grab_frame(ffmpeg, video, chosen, full):
+                    try:
+                        with open(full, "rb") as fh:
+                            data = fh.read()
+                    except OSError:
+                        data = None
+                if data is None:
+                    for ts, probe_data, _luma in probes:
+                        if ts == chosen:
+                            data = probe_data
+                            break
+                if data is None:
+                    continue
+                if self._adult_poster_hash(data) in avoid_hashes:
+                    continue
+                return data, normalised is not None
+            return None
 
     def _adult_frame_image_bytes(self, name, stems):
         """A face-bearing frame of the entry's own video as raw
@@ -1786,7 +1909,9 @@ class AdultCoverMixin:
             if not video:
                 return None
             extracted = self._adult_extract_frame(
-                ffmpeg, shutil.which("ffprobe"), video)
+                ffmpeg, shutil.which("ffprobe"), video,
+                avoid_hashes=self._adult_poster_avoid_hashes(
+                    os.path.dirname(stems[0])))
             if not extracted:
                 return None
             frame, has_face = extracted
@@ -1821,7 +1946,8 @@ class AdultCoverMixin:
             if not video:
                 return None
             extracted = self._adult_extract_frame(
-                ffmpeg, shutil.which("ffprobe"), video)
+                ffmpeg, shutil.which("ffprobe"), video,
+                avoid_hashes=self._adult_poster_avoid_hashes(lib_dir))
             if not extracted:
                 return None
             frame, has_face = extracted
@@ -1833,7 +1959,70 @@ class AdultCoverMixin:
                 self._adult_write_image(stem + "-poster.jpg", poster)
                 self._adult_write_image(stem + ".jpg", fanart)
             self._adult_alias_profile_images(lib_dir, stems[0])
-            return {"face": has_face}
+            # Folder-level aliases hardlink the poster inode; a
+            # re-frame (dedupe guard) must repoint them or the
+            # media server keeps showing the replaced image.
+            for alias in ("poster.jpg", "folder.jpg", "backdrop.jpg"):
+                target = os.path.join(lib_dir, alias)
+                if os.path.lexists(target):
+                    self._adult_write_image(target, poster)
+            return {"face": has_face,
+                    "hash": self._adult_poster_hash(poster),
+                    "source_video": os.path.basename(video)}
         except Exception:
             logger.warning("浣熊 国产兜底抽帧海报失败（不影响入库）")
             return None
+
+    def _adult_poster_dedupe_guard(self):
+        """巡检纠重：两部海报字节相同（同一内容两处入库、
+        确定性抽帧选了同一帧）时，后落地的那部换成自己
+        视频的另一帧，动态留记录。官方封面不擅自替换，
+        只告警一次。每小时一轮，扫描只读海报文件。"""
+        try:
+            now = time.time()
+            if now - float(self._state.get(
+                    "adult_last_poster_dedupe", 0)) < 3600:
+                return
+            self._state["adult_last_poster_dedupe"] = now
+            done = self._state.get("adult_done") or {}
+            for digest, dirs_for in \
+                    self._adult_library_posters().items():
+                if len(dirs_for) < 2:
+                    continue
+                def _mtime(lib_dir):
+                    try:
+                        return max(
+                            os.path.getmtime(os.path.join(lib_dir, f))
+                            for f in os.listdir(lib_dir)
+                            if f == "poster.jpg"
+                            or f.endswith("-poster.jpg"))
+                    except (OSError, ValueError):
+                        return 0
+                victim = max(dirs_for, key=_mtime)
+                name = os.path.basename(os.path.normpath(victim))
+                entry = done.get(name) or {}
+                source = (entry.get("meta") or {}).get("poster_source")
+                if source and source != "frame":
+                    key = f"poster_dup_alert:{digest}"
+                    if not self._state.get(key):
+                        self._state[key] = now
+                        self._record_event(
+                            "poster", "海报重复",
+                            f"《{name}》海报与另一部相同，"
+                            "官方封面不自动替换，请人工核对")
+                    continue
+                result = self._adult_frame_poster(
+                    name, victim, [os.path.join(victim, name)])
+                if result and result.get("hash") != digest:
+                    if entry.get("meta") is not None:
+                        entry["meta"]["poster_hash"] = result["hash"]
+                        entry["meta"]["poster_source"] = "frame"
+                    self._record_event(
+                        "poster", "海报已纠正",
+                        f"《{name}》海报与另一部重复，"
+                        "已换成自己视频的另一帧")
+                    self._audit("adult_poster_dedupe", name,
+                                "重复海报已换帧纠正")
+            self._save_state()
+        except Exception:
+            logger.warning("浣熊 海报纠重巡检失败（下轮重试）")

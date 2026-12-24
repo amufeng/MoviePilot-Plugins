@@ -506,6 +506,204 @@ class LinkageMixin(SharedLifecycleMixin):
                 "required_lanes": sorted(enabled),
                 "captured_at": time.time()}
 
+    # ---- 移动识别（2026-12-22 换目录误判框架修复） ----
+    # 文件换目录不是删除：消失判定前先在配对根内找它搬去了哪。
+    # 同 inode 找到 = 改名/平移，账本路径直接更新、联动继续；
+    # 新 inode 但同名同大小唯一命中（或成人账本 delivered 路径
+    # 命中）= 复制式搬移，硬链接身份已断，账本路径更新并标记
+    # 人工确认，标记未清前永不自动入队删除。找不到才按真删除
+    # 走原判定。索引按根缓存 60 秒，命中后逐项实查文件仍在。
+    _MOVE_INDEX_TTL = 60
+    _RECYCLE_BIN_NAME = ".raccoonlinkclean-recycle-bin"
+
+    def _move_index(self, root):
+        cache = getattr(self, "_move_index_cache", None)
+        if cache is None:
+            cache = self._move_index_cache = {}
+        now = time.time()
+        hit = cache.get(root)
+        if hit and now - hit[0] < self._MOVE_INDEX_TTL:
+            return hit[1]
+        by_inode = {}
+        by_name_size = {}
+        if root and os.path.isdir(root):
+            for dp, dn, fn in os.walk(root):
+                dn[:] = [d for d in dn if d != self._RECYCLE_BIN_NAME]
+                for name in fn:
+                    path = os.path.join(dp, name)
+                    try:
+                        st = os.stat(path)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    by_inode[f"{st.st_dev}:{st.st_ino}"] = path
+                    by_name_size.setdefault((name, st.st_size), []).append(path)
+        index = {"by_inode": by_inode, "by_name_size": by_name_size}
+        cache[root] = (now, index)
+        return index
+
+    def _adult_peer_ledger(self):
+        """RaccoonAdult 的成人账本（只读）：分类迁移只更新它自家
+        账本，LinkClean 账本 stale 时以它为 repoint 依据。读不到
+        返回空，移动识别退回同名同大小查找。"""
+        cache = getattr(self, "_adult_peer_cache", None)
+        now = time.time()
+        if cache and now - cache[0] < 300:
+            return cache[1]
+        peer = {}
+        try:
+            state = self.get_data("raccoonadult_state_v1",
+                                  plugin_id="RaccoonAdult")
+        except Exception:
+            state = None
+        if isinstance(state, dict):
+            links = state.get("adult_links")
+            if isinstance(links, dict):
+                peer["links"] = links
+            delivered = {}
+            done = state.get("adult_done")
+            if isinstance(done, dict):
+                for record in done.values():
+                    if not isinstance(record, dict):
+                        continue
+                    for path in record.get("delivered") or []:
+                        if isinstance(path, str) and path:
+                            delivered.setdefault(
+                                os.path.basename(path), []).append(path)
+            peer["delivered"] = delivered
+        self._adult_peer_cache = (now, peer)
+        return peer
+
+    def _resolve_moved_counterpart(self, lane, ledger, key, entry,
+                                   pair, missing_side):
+        """一侧路径缺失时在配对根内找搬移后的文件。
+
+        返回 {"kind": "rename"|"copy", "path": 新路径} 或 None。
+        rename = 同 inode；copy = 新 inode 同名同大小唯一命中，
+        或成人对端账本同 key / delivered 路径实存命中。"""
+        left_field, right_field = LEDGER_PATH_FIELDS[ledger]
+        if missing_side == "left":
+            field, root = left_field, pair[1]
+        else:
+            field, root = right_field, pair[0]
+        old_path = entry.get(field) or ""
+        if not root or self._is_linkage_vol3_path(root):
+            # /vol3 禁区不遍历；音乐 lane 的移动识别因此不走全库
+            # 查找，靠批量熔断与复活校验兜底（见报告残余风险）。
+            return None
+        index = self._move_index(root)
+        found = index["by_inode"].get(str(key))
+        # 同 inode 还须同文件名：根内另一个硬链接（如临时多链）
+        # 不是搬移后的配对文件，认错会把账本指到错误路径。
+        if (found and found != old_path and os.path.lexists(found)
+                and os.path.basename(found) == os.path.basename(old_path)):
+            return {"kind": "rename", "path": found}
+        # 成人对端账本同 key 路径：分类迁移的权威新位置。
+        if lane == "adult" and missing_side == "left":
+            peer = self._adult_peer_ledger()
+            peer_entry = (peer.get("links") or {}).get(str(key))
+            if isinstance(peer_entry, dict):
+                peer_path = peer_entry.get("lib") or ""
+                if (peer_path and peer_path != old_path
+                        and is_within(peer_path, root, include_root=False)
+                        and os.path.lexists(peer_path)):
+                    try:
+                        st = os.stat(peer_path)
+                    except OSError:
+                        st = None
+                    if st is not None and stat.S_ISREG(st.st_mode):
+                        kind = ("rename" if f"{st.st_dev}:{st.st_ino}" == str(key)
+                                else "copy")
+                        return {"kind": kind, "path": peer_path}
+            # delivered 路径按文件名+大小核对。
+            size = entry.get("fp_size")
+            base = os.path.basename(old_path)
+            for peer_path in (peer.get("delivered") or {}).get(base, []):
+                if peer_path == old_path or not os.path.lexists(peer_path):
+                    continue
+                if not is_within(peer_path, root, include_root=False):
+                    continue
+                try:
+                    st = os.stat(peer_path)
+                except OSError:
+                    continue
+                if size is None or st.st_size == size:
+                    kind = ("rename" if f"{st.st_dev}:{st.st_ino}" == str(key)
+                            else "copy")
+                    return {"kind": kind, "path": peer_path}
+        size = entry.get("fp_size")
+        if size is None:
+            return None
+        base = os.path.basename(old_path)
+        candidates = [path for path in
+                      index["by_name_size"].get((base, size), [])
+                      if path != old_path and os.path.lexists(path)]
+        # 同名同大小单独不够：通用文件名（movie.mkv）在别的条目
+        # 下同名同大小是常态，误认会把真删除洗成搬移。复制识别
+        # 必须父目录同名（番号目录换层级时父名不变）；旧文件
+        # 直接在根下时文件名本身即条目名，唯一命中可接受。
+        parent = os.path.basename(os.path.dirname(old_path))
+        root_name = os.path.basename(os.path.normpath(root))
+        if parent and parent != root_name:
+            candidates = [path for path in candidates
+                          if os.path.basename(os.path.dirname(path)) == parent]
+        if len(candidates) == 1:
+            return {"kind": "copy", "path": candidates[0]}
+        return None
+
+    def _apply_moved_counterpart(self, lane, ledger, key, entry,
+                                 missing_side, moved):
+        """把账本路径 repoint 到搬移后位置并排队事件。"""
+        left_field, right_field = LEDGER_PATH_FIELDS[ledger]
+        field = left_field if missing_side == "left" else right_field
+        old_path = entry.get(field)
+        entry[field] = moved["path"]
+        if moved["kind"] == "copy":
+            entry["copy_moved_review"] = {
+                "from": old_path, "to": moved["path"], "ts": time.time()}
+        else:
+            entry.pop("copy_moved_review", None)
+        store = getattr(self, "_graph_store_obj", None)
+        if store is not None:
+            try:
+                store.note_entry_changed(ledger, key, entry)
+            except Exception:
+                pass
+        events = getattr(self, "_pending_move_events", None)
+        if events is None:
+            events = self._pending_move_events = []
+        events.append((lane, ledger, str(key),
+                       entry.get("title") or os.path.basename(moved["path"]),
+                       moved["kind"]))
+        return moved
+
+    def _flush_move_events(self):
+        """把本轮移动识别结果入统一事件记录（聚合一条，避免
+        批量迁移刷爆动态区只留 50 条的上限）。调用方负责落盘。"""
+        events = getattr(self, "_pending_move_events", None) or []
+        if not events:
+            return False
+        self._pending_move_events = []
+        renames = [e for e in events if e[4] == "rename"]
+        copies = [e for e in events if e[4] == "copy"]
+        if renames:
+            self._record_event(
+                "link_repointed", "联动账本已更新",
+                f"{len(renames)} 份文件换了目录，账本路径已更新，"
+                "不按删除处理")
+            self._audit("link_repointed", "linkage",
+                        f"改名/平移 repoint {len(renames)} 条")
+        if copies:
+            names = "、".join(str(e[3])[:40] for e in copies[:3])
+            self._record_event(
+                "link_copy_moved", "库侧已换新文件",
+                f"{len(copies)} 份文件是复制式搬移（{names}），"
+                "硬链接已断，转人工确认，确认前不联动删除")
+            self._audit("link_copy_moved", "linkage",
+                        f"复制式搬移转人工确认 {len(copies)} 条")
+        return True
+
     def _observe_entry(self, lane, ledger, key, entry, pairs,
                        chain_cache, errors):
         left_field, right_field = LEDGER_PATH_FIELDS[ledger]
@@ -554,6 +752,32 @@ class LinkageMixin(SharedLifecycleMixin):
         if "unknown" in (left_state, right_state):
             errors.add("endpoint_unobservable")
             return observation
+        # 移动识别先于消失判定：一侧缺失先在配对根内找搬移后
+        # 的文件，找到即 repoint 账本、本轮按双侧存在处理，
+        # 绝不把换目录当删除入队（2026-12-22 误判根因修复）。
+        if (left_state, right_state) in (("missing", "present"),
+                                         ("present", "missing")):
+            missing_side = "left" if left_state == "missing" else "right"
+            moved = self._resolve_moved_counterpart(
+                lane, ledger, key, entry, pair, missing_side)
+            if moved is not None:
+                self._apply_moved_counterpart(
+                    lane, ledger, key, entry, missing_side, moved)
+                observation["moved"] = moved
+                if missing_side == "left":
+                    left_path = moved["path"]
+                    left_state, left_st = self._observe_path(left_path)
+                    observation["left_path"] = left_path
+                    observation["left_state"] = left_state
+                    observation["left_stat"] = self._stat_record(left_st)
+                    observation["_left_observed"] = (left_state, left_st)
+                else:
+                    right_path = moved["path"]
+                    right_state, right_st = self._observe_path(right_path)
+                    observation["right_path"] = right_path
+                    observation["right_state"] = right_state
+                    observation["right_stat"] = self._stat_record(right_st)
+                    observation["_right_observed"] = (right_state, right_st)
         states = (left_state, right_state)
         if states in (("missing", "present"), ("present", "missing")):
             observation["candidate"] = True
@@ -594,6 +818,10 @@ class LinkageMixin(SharedLifecycleMixin):
                 suppression.append("recently_rejected")
         if entry.get("delete_rejected"):
             suppression.append("delete_rejected")
+        if entry.get("copy_moved_review"):
+            # 复制式搬移后硬链接身份已断：人工确认前永不自动
+            # 入队，宁可联动停摆也不误删原件。
+            suppression.append("copy_moved_review")
         if lane == "video" and getattr(self, "_dry_run", False) \
                 and entry.get("dry_notified"):
             suppression.append("dry_run_already_notified")
@@ -1101,6 +1329,10 @@ class LinkageMixin(SharedLifecycleMixin):
         self._state["pending_approval"].append(item)
         self._audit("delete_queued", item.get("twin") or item.get("name") or item.get("hash"),
                     item.get("evidence", ""))
+        self._record_event(
+            "delete", "待删产生",
+            f"《{self._approval_item_view(item)['name']}》进待删清单，"
+            f"共 {len(self._state['pending_approval'])} 项等你批准")
         self._notify_approval_digest()
 
     def _approval_digest(self):
@@ -1389,9 +1621,28 @@ class LinkageMixin(SharedLifecycleMixin):
             self._state["approval_reconfirm_required"] = True
         else:
             self._state.pop("approval_reconfirm_required", None)
-        self._save_state()
         self._audit("approval_executed", "pending_approval",
                     f"files={n_files} records={n_records} skipped={n_skip}")
+        # 统一事件记录：执行结果先入账再落盘（旧实现审计写在
+        # 保存之后，执行记录根本没落盘，页面无从确认）。
+        names = [self._approval_item_view(i)["name"] for i in items[:3]]
+        history = self._state.setdefault("delete_history", [])
+        history.append({
+            "ts": time.time(),
+            "action": "auto" if auto else "approved",
+            "names": names, "count": len(items),
+            "files": n_files, "records": n_records,
+            "skipped": n_skip, "freed_bytes": freed_bytes})
+        del history[:-20]
+        parts = [f"删文件 {n_files} 个", f"清种子记录 {n_records} 条"]
+        if n_skip:
+            parts.append(f"{n_skip} 项转人工复核")
+        if freed_bytes:
+            parts.append(f"腾出 {freed_bytes / 1e9:.1f} GB")
+        self._record_event(
+            "delete", "自动删除" if auto else "待删已执行",
+            "，".join(parts))
+        self._save_state()
         if not auto:
             notify_text = (f"执行完毕：删除文件 {n_files} 个，"
                            f"清除种子记录 {n_records} 条，"
@@ -1444,10 +1695,10 @@ class LinkageMixin(SharedLifecycleMixin):
             detail.append(f"腾出 {result['freed_bytes'] / 1e9:.1f} GB")
         if result.get("skipped"):
             detail.append(f"{result['skipped']} 项未执行、已留置待人工复核")
-        text = f"已自动处理 {done} 项"
-        if detail:
-            text += "：" + "，".join(detail)
-        self._notify("浣熊 · 自动处理", text + "。")
+        # feng 2026-12-21 定：自动删除只进页面动态，不发通知
+        # （执行事件已由 _execute_approved_deletes 入账）。
+        logger.info(f"浣熊 自动处理 {done} 项"
+                    + ("：" + "，".join(detail) if detail else ""))
 
     def _record_manifest_absent(self, inst, thash, source=None, torrents=None):
         """Only the downloader's CURRENT file mapping can prove total absence.
@@ -1674,7 +1925,7 @@ class LinkageMixin(SharedLifecycleMixin):
         return ok_all
 
     def api_status(self):
-        return {"success": True, "data": {
+        return {"success": True, "message": "", "data": {
             "links": len(self._state.get("links", {})),
             "pending_deletes": len(self._state.get("pending_deletes", [])),
             "pending_approval": len(self._state.get("pending_approval", [])),
@@ -2558,7 +2809,8 @@ class LinkageMixin(SharedLifecycleMixin):
         return self._approval_view()
 
     def api_pending(self):
-        return {"success": True, "data": self._api_approval_batch()}
+        return {"success": True, "message": "",
+                "data": self._api_approval_batch()}
 
     @staticmethod
     def _approval_batch_id(confirmation, payload):
@@ -2579,19 +2831,21 @@ class LinkageMixin(SharedLifecycleMixin):
         batch_id = self._approval_batch_id(confirmation, payload)
         if not batch_id:
             return {"success": False,
-                    "message": "缺少清单校验值；请刷新插件页后重试。"}
+                    "message": "缺少清单校验值；请刷新插件页后重试。",
+                    "data": None}
         result = self._execute_approved_deletes(batch_id=batch_id)
         if not result.get("executed"):
             return {"success": False,
                     "message": result.get("message")
-                    or "批准未执行，请刷新插件页重新查看清单。"}
+                    or "批准未执行，请刷新插件页重新查看清单。",
+                    "data": None}
         message = (f"已执行：删除文件 {result['files']} 个，"
                    f"清除种子记录 {result['records']} 条")
         if result["skipped"]:
             message += f"，跳过并转人工复核 {result['skipped']} 项"
             for failure in result.get("failures", [])[:5]:
                 message += f"；《{failure['name']}》未执行：{failure['reason']}"
-        return {"success": True, "message": message + "。"}
+        return {"success": True, "message": message + "。", "data": None}
 
 
     @_serialized_state
@@ -2617,6 +2871,16 @@ class LinkageMixin(SharedLifecycleMixin):
             if item.get("kind") == "adult" and item.get("key"):
                 self._state.setdefault("adult_rejected", {})[item["key"]] = now
         self._audit("approval_rejected", "pending_approval", f"用户驳回 {len(items)} 项待删，不执行")
+        history = self._state.setdefault("delete_history", [])
+        history.append({
+            "ts": now, "action": "rejected", "names": [],
+            "count": len(items), "files": 0, "records": 0,
+            "skipped": 0, "freed_bytes": 0})
+        del history[:-20]
+        if items:
+            self._record_event(
+                "delete", "待删已取消",
+                f"{len(items)} 项不删，30 天内不再进清单")
         self._save_state()
         return len(items)
 
@@ -2625,14 +2889,17 @@ class LinkageMixin(SharedLifecycleMixin):
         confirmation = self._approval_batch_id(confirmation, payload)
         if not confirmation:
             return {"success": False,
-                    "message": "缺少清单校验值；请刷新插件页后重试。"}
+                    "message": "缺少清单校验值；请刷新插件页后重试。",
+                    "data": None}
         count = self._reject_confirmed_batch(confirmation)
         if not count:
             return {"success": False,
-                    "message": "待删清单已经变化或为空，请刷新插件页重新查看。"}
+                    "message": "待删清单已经变化或为空，请刷新插件页重新查看。",
+                    "data": None}
         return {"success": True,
                 "message": f"已取消这批 {count} 项，不会删除；"
-                           "同类动作 30 天内不会再进待删清单。"}
+                           "同类动作 30 天内不会再进待删清单。",
+                "data": None}
 
     @_serialized_state
     def _reject_confirmed_batch(self, confirmation):
@@ -2641,5 +2908,6 @@ class LinkageMixin(SharedLifecycleMixin):
         return self._do_reject_deletes()
 
     def api_audit(self):
-        return {"success": True, "data": self._state.get("audit", [])[-100:]}
+        return {"success": True, "message": "",
+                "data": self._state.get("audit", [])[-100:]}
 

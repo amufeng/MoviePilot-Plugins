@@ -5,3 +5,11 @@
 # source degrades to disabled and every other line is
 # unaffected (see javrate.py).
 curl_cffi>=0.7
+# Face detection (YuNet) gates every landscape cover crop.
+# MoviePilot's Docker image carries onnxruntime, the fnOS-native
+# build does not — without it detection silently returns "no
+# information" and crops shipped unverified (092415_159
+# recurrence, 2026-12-22). Declare it so every install route
+# provides it; the pipeline also refuses blind landscape crops
+# when the detector is unavailable anyway.
+onnxruntime>=1.17

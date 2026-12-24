@@ -65,7 +65,7 @@ class RaccoonLinkClean(UIMixin, PatrolExecutionMixin, PatrolMixin, SweepMixin, A
     plugin_name = "浣熊联动清理"
     plugin_desc = "删片联动清理原件与种子记录，巡逻判定死种与孤儿文件，待删清单确认后执行。"
     plugin_icon = "raccoonlinkclean.png"
-    plugin_version = "0.1.0"
+    plugin_version = "0.1.1"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoonlinkclean_"
@@ -81,6 +81,12 @@ class RaccoonLinkClean(UIMixin, PatrolExecutionMixin, PatrolMixin, SweepMixin, A
     _sweep_enabled = True
     _linkage_recycle_enabled = False
     _delete_delay_minutes = 60
+    # 批量消失熔断阈值（默认开）：单轮同 lane 入队上限、占账本
+    # 比例上限、同父目录同时消失上限、执行侧单 tick 上限。
+    _linkage_burst_max_per_lane = 20
+    _linkage_burst_ratio = 0.10
+    _linkage_burst_max_per_parent = 5
+    _linkage_execute_max_per_tick = 20
     _download_root = ""
     _library_root = ""
     _music_download_root = ""
@@ -376,6 +382,23 @@ class RaccoonLinkClean(UIMixin, PatrolExecutionMixin, PatrolMixin, SweepMixin, A
                 self._delete_delay_minutes = min(1440, max(1, int(config.get("delete_delay_minutes", 60))))
             except Exception:
                 self._delete_delay_minutes = 60
+            def _burst_int(name, default, lo, hi):
+                try:
+                    return min(hi, max(lo, int(config.get(name, default))))
+                except (TypeError, ValueError):
+                    return default
+            self._linkage_burst_max_per_lane = _burst_int(
+                "linkage_burst_max_per_lane", 20, 1, 10000)
+            self._linkage_burst_max_per_parent = _burst_int(
+                "linkage_burst_max_per_parent", 5, 1, 10000)
+            self._linkage_execute_max_per_tick = _burst_int(
+                "linkage_execute_max_per_tick", 20, 1, 10000)
+            try:
+                self._linkage_burst_ratio = min(
+                    1.0, max(0.01, float(config.get(
+                        "linkage_burst_ratio_percent", 10)) / 100.0))
+            except (TypeError, ValueError):
+                self._linkage_burst_ratio = 0.10
             # 一次性清理（v0.9.123 手术）：刮削下线，存量配置里
             # 的 JavDB 账号/密码与刮削开关是看不见、改不掉的残留，
             # 清掉并落盘；删除不改变任何行为（这些键已不再读取）。
@@ -510,7 +533,8 @@ class RaccoonLinkClean(UIMixin, PatrolExecutionMixin, PatrolMixin, SweepMixin, A
                 ("last_sweep", ""), ("hist_seen", []), ("pending_verify", {}),
                 ("verified_ok", {}), ("pending_verify_qb", {}), ("last_sweep_qb", ""),
                 ("legacy_pending_review", []), ("retired_relationships", {}),
-                ("audit", []), ("last_approval_notify", 0), ("sweep_rejected", {}),
+                ("audit", []), ("event_log", []), ("delete_history", []),
+                ("last_approval_notify", 0), ("sweep_rejected", {}),
                 ("sweep_clean", {}),
                 ("music_rejected", {}),
                 ("tail_cleanup_pending", {}), ("records_kept_audit_at", {}),
@@ -522,6 +546,7 @@ class RaccoonLinkClean(UIMixin, PatrolExecutionMixin, PatrolMixin, SweepMixin, A
                 ("adult_rejected", {}), ("adult_tail_cleanup_pending", {}),
                 ("adult_last_detect", 0),
                 ("record_pending_review", []), ("inflight_actions", {}), ("state_version", 0),
+                ("linkage_frozen_lanes", {}),
             )
             for key, default in defaults:
                 if isinstance(raw_state, dict) and key in raw_state and not _state_value_type_ok(raw_state[key], default):
@@ -819,6 +844,57 @@ class RaccoonLinkClean(UIMixin, PatrolExecutionMixin, PatrolMixin, SweepMixin, A
                     "shadow_plan_mismatch", "shadow_required_lanes",
                     "shadow_zero_cycle_complete", "shadow_zero_since"):
             state.pop(key, None)
+        # 统一事件记录补记（2026-12-21 信息沟通面统一，与
+        # RaccoonAdult 同模型）：event_log 上线前的执行只留在
+        # 审计流水里，且 approval_executed 曾写在保存之后未
+        # 落盘；从审计补出最近的批准执行/取消记录，让用户能
+        # 在详情页确认删过什么。只补一次（键不存在时）。
+        if "delete_history" not in state:
+            history = []
+            for entry in state.get("audit", []) or []:
+                if not isinstance(entry, dict):
+                    continue
+                evidence = str(entry.get("evidence") or "")
+                if entry.get("action") == "approval_executed":
+                    nums = dict(re.findall(r"(files|records|skipped)=(\d+)", evidence))
+                    history.append({
+                        "ts": float(entry.get("ts") or 0),
+                        "action": "approved", "names": [],
+                        "count": int(nums.get("files", 0)) + int(nums.get("records", 0)),
+                        "files": int(nums.get("files", 0)),
+                        "records": int(nums.get("records", 0)),
+                        "skipped": int(nums.get("skipped", 0)),
+                        "freed_bytes": 0})
+                elif entry.get("action") == "approval_rejected":
+                    match = re.search(r"(\d+) 项", evidence)
+                    history.append({
+                        "ts": float(entry.get("ts") or 0),
+                        "action": "rejected", "names": [],
+                        "count": int(match.group(1)) if match else 0,
+                        "files": 0, "records": 0, "skipped": 0,
+                        "freed_bytes": 0})
+            state["delete_history"] = history[-20:]
+        if "event_log" not in state:
+            labels = {"approved": "待删已执行", "auto": "自动删除",
+                      "rejected": "待删已取消"}
+            events = []
+            for h in state.get("delete_history", []) or []:
+                parts = []
+                if h.get("files"):
+                    parts.append(f"删文件 {h['files']} 个")
+                if h.get("records"):
+                    parts.append(f"清种子记录 {h['records']} 条")
+                if h.get("skipped"):
+                    parts.append(f"{h['skipped']} 项转人工复核")
+                if h.get("action") == "rejected" and h.get("count"):
+                    parts.append(f"{h['count']} 项不删，30 天内不再进清单")
+                if h.get("freed_bytes"):
+                    parts.append(f"腾出 {h['freed_bytes'] / 1e9:.1f} GB")
+                events.append({
+                    "ts": float(h.get("ts") or 0), "kind": "delete",
+                    "label": labels.get(h.get("action"), "待删处置"),
+                    "detail": "，".join(parts)})
+            state["event_log"] = events[-50:]
         state["schema_version"] = target_version
 
 
@@ -863,15 +939,44 @@ class RaccoonLinkClean(UIMixin, PatrolExecutionMixin, PatrolMixin, SweepMixin, A
     def get_command() -> List[Dict[str, Any]]:
         return []
 
+    def api_linkage_unfreeze(self, confirm: bool = False):
+        """人工确认后恢复批量消失熔断冻结的联动通道。"""
+        frozen = self._state.get("linkage_frozen_lanes") or {}
+        if not frozen:
+            return {"success": True, "message": "联动通道未处于熔断状态",
+                    "data": {"frozen": []}}
+        if not confirm:
+            return {"success": False,
+                    "message": "请先核对目录搬移情况，再确认恢复联动",
+                    "data": {"frozen": sorted(frozen)}}
+        lanes = sorted(frozen)
+        self._state["linkage_frozen_lanes"] = {}
+        self._record_event("linkage_unfrozen", "联动已恢复",
+                           "人工确认后恢复联动删除侦测")
+        self._audit("linkage_unfrozen", "linkage",
+                    f"人工恢复熔断通道：{'、'.join(lanes)}")
+        self._save_state()
+        return {"success": True, "message": "联动已恢复",
+                "data": {"frozen": []}}
+
     def get_api(self) -> List[Dict[str, Any]]:
+        # MP 插件 API 未声明 auth 时宿主默认 API 密钥认证；
+        # 详情页按钮以登录令牌（bearer）调用，页面 POST 端点
+        # 必须显式声明 auth=bear，否则 401 并触发前端退出登录
+        # （2026-12-20 一键删除必现退出根因）。GET 只读端点
+        # 保留默认 apikey，供 REST 诊断调用。
+        # 返回信封必须恰好三键 success/message/data：原生版前端
+        # 拦截器校验信封，缺键或多键判 invalid-envelope 报「服务
+        # 器返回了无效响应」且吞掉 message（2026-12-21 实证）。
+        # 审计测试 test_api_auth 钉住全部端点。
         return [
             {"path": "/relay_status", "endpoint": self.api_status, "methods": ["GET"],
              "summary": "浣熊状态"},
             {"path": "/relay_pending", "endpoint": self.api_pending, "methods": ["GET"],
              "summary": "待删清单（自动删除关闭时）"},
-            {"path": "/relay_approve_deletes", "endpoint": self.api_approve_deletes, "methods": ["POST"],
+            {"path": "/relay_approve_deletes", "endpoint": self.api_approve_deletes, "methods": ["POST"], "auth": "bear",
              "summary": "批准执行待删清单"},
-            {"path": "/relay_reject_deletes", "endpoint": self.api_reject_deletes, "methods": ["POST"],
+            {"path": "/relay_reject_deletes", "endpoint": self.api_reject_deletes, "methods": ["POST"], "auth": "bear",
              "summary": "取消待删清单（整批不删除）"},
             {"path": "/relay_audit", "endpoint": self.api_audit, "methods": ["GET"],
              "summary": "审计流水（每个动作的依据与结果）"},
@@ -881,16 +986,18 @@ class RaccoonLinkClean(UIMixin, PatrolExecutionMixin, PatrolMixin, SweepMixin, A
              "summary": "查看巡逻分类报告"},
             {"path": "/relay_patrol_pending", "endpoint": self.api_patrol_pending, "methods": ["GET"],
              "summary": "查看巡逻待删计划"},
-            {"path": "/relay_patrol_select_action", "endpoint": self.api_patrol_select_action, "methods": ["POST"],
+            {"path": "/relay_patrol_select_action", "endpoint": self.api_patrol_select_action, "methods": ["POST"], "auth": "bear",
              "summary": "选择巡逻项目动作"},
-            {"path": "/relay_patrol_approve", "endpoint": self.api_patrol_approve_plan, "methods": ["POST"],
+            {"path": "/relay_patrol_approve", "endpoint": self.api_patrol_approve_plan, "methods": ["POST"], "auth": "bear",
              "summary": "确认执行巡逻计划"},
-            {"path": "/relay_patrol_reject", "endpoint": self.api_patrol_reject_plan, "methods": ["POST"],
+            {"path": "/relay_patrol_reject", "endpoint": self.api_patrol_reject_plan, "methods": ["POST"], "auth": "bear",
              "summary": "取消巡逻待删计划"},
             {"path": "/relay_patrol_orphans", "endpoint": self.api_patrol_orphans, "methods": ["GET"],
              "summary": "查看孤儿文件与空目录扫描"},
-            {"path": "/relay_patrol_recover_inflight", "endpoint": self.api_patrol_recover_inflight, "methods": ["POST"],
+            {"path": "/relay_patrol_recover_inflight", "endpoint": self.api_patrol_recover_inflight, "methods": ["POST"], "auth": "bear",
              "summary": "人工复核恢复巡逻执行标记"},
+            {"path": "/relay_linkage_unfreeze", "endpoint": self.api_linkage_unfreeze, "methods": ["POST"], "auth": "bear",
+             "summary": "人工确认后恢复熔断的联动通道"},
         ]
 
     # RT50（v0.9.122）：设置页的账号加/删按钮与对应接口已整体
@@ -922,7 +1029,7 @@ class RaccoonLinkClean(UIMixin, PatrolExecutionMixin, PatrolMixin, SweepMixin, A
         if getattr(self, "_adult_enabled", False) \
                 and not getattr(self, "_adult_ready", False):
             problems.append("成人联动删除未就绪")
-        return {"success": True, "data": {
+        return {"success": True, "message": "", "data": {
             "version": self.plugin_version,
             "enabled": bool(getattr(self, "_enabled", False)),
             "dry_run": bool(getattr(self, "_dry_run", False)),
@@ -1041,6 +1148,27 @@ class RaccoonLinkClean(UIMixin, PatrolExecutionMixin, PatrolMixin, SweepMixin, A
             self.post_message(mtype=MessageType.Plugin, title=title, text=text)
         except Exception as e:
             logger.error(f"浣熊 发送通知失败: {e}")
+
+    def _record_event(self, kind, label, detail):
+        """统一事件记录（2026-12-21 信息沟通面统一，与
+        RaccoonAdult 同模型）：每个用户可见的状态变化——待删
+        产生、批准/取消、执行结果、巡逻判定与处理、清死种、
+        人工复核——都经这里入账一条，详情页动态区只读这份
+        记录渲染，通知文案与页面同源，不再各写各的、只有
+        日志没有界面。只记片名与数字，不记路径/哈希。
+        调用方负责随后 _save_state 落盘。"""
+        try:
+            log = self._state.setdefault("event_log", [])
+            now = time.time()
+            if log and log[-1].get("label") == label \
+                    and log[-1].get("detail") == detail \
+                    and now - float(log[-1].get("ts") or 0) < 60:
+                return
+            log.append({"ts": now, "kind": kind, "label": label,
+                        "detail": str(detail)[:200]})
+            del log[:-50]
+        except Exception:
+            pass
 
     def _audit(self, action: str, target, evidence: str):
         """审计流水：每个关键动作记下「做了什么 / 对谁 / 依据什么」，滚动保留最近 300 条。

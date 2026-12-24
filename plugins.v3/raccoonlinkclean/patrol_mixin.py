@@ -1394,4 +1394,5 @@ class PatrolMixin:
         return copy.deepcopy(report)
 
     def api_patrol_report(self):
-        return {"success": True, "data": self._patrol_public_report()}
+        return {"success": True, "message": "",
+                "data": self._patrol_public_report()}

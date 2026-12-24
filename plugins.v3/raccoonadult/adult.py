@@ -32,10 +32,19 @@ ADULT_SUBTITLE_EXTS = frozenset({
     ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup",
 })
 
+# Camera / phone generic numbering (feng 2026-12-22): a folder
+# of IMG-0007 / VIDEO-20 style files is a creator pack, not 52
+# catalogue numbers — these prefixes never extract as codes.
+# Resolution tokens (HD1080) ride along: same misread class.
+GENERIC_NUMBER_PREFIXES = frozenset({
+    "IMG", "VIDEO", "DSC", "MOV", "VID", "GOPR", "DJI", "PXL",
+    "CIMG", "DSCN", "DSCF", "IMGP", "PICT", "MVIMG", "CLIP",
+})
+
 _STOP_CODES = frozenset({
     "H264", "H265", "X264", "X265", "HEVC", "AVC", "AAC", "DTS",
-    "WEB", "BLURAY", "DDP", "MP4", "MKV",
-})
+    "WEB", "BLURAY", "DDP", "MP4", "MKV", "HD", "FHD", "UHD",
+}) | GENERIC_NUMBER_PREFIXES
 
 
 def atomic_write_bytes(path, content):
@@ -221,6 +230,38 @@ def adult_code_conflict(text):
     if second and second != code:
         return second
     return None
+
+
+_GENERIC_NUMBERED_RE = re.compile(
+    r"^(?:%s)[-_ ]?\d+$" % "|".join(sorted(GENERIC_NUMBER_PREFIXES)),
+    re.IGNORECASE)
+
+
+def generic_numbered_name(name):
+    """Whether one file name is camera generic numbering only
+    (IMG-0007.mp4 / VIDEO-20 / DSC_0001): a generic prefix plus
+    a pure digit sequence, nothing else in the stem."""
+    return bool(_GENERIC_NUMBERED_RE.match(_stem_of(name).strip()))
+
+
+def creator_pack_videos(entry_name, video_names):
+    """Whether one entry is a creator pack (feng 2026-12-22):
+    a folder whose name and videos carry NO real catalogue
+    code, dominated by camera generic numbering — at least
+    two generic-numbered videos and at least half the pack
+    (the lyainevan specimen mixes a few code-less descriptive
+    titles among 44 IMG_/video_ files; they ride along as
+    episodes). A real code anywhere is not a pack — it
+    decides through the original conflict / coded lines."""
+    if adult_code_of(entry_name):
+        return False
+    names = list(video_names or ())
+    if len(names) < 2:
+        return False
+    if any(adult_code_of(n) for n in names):
+        return False
+    generic = sum(1 for n in names if generic_numbered_name(n))
+    return generic >= 2 and generic * 2 >= len(names)
 
 
 # --- Category routing (backup-source plan, 2026-12-02) ---
@@ -957,7 +998,7 @@ ADULT_CATEGORY_TABLE = (
      and ctx["source"] != "myfans"
      and bool(western_parts(ctx["name"]))},
     {"key": "creator", "folder": "创作者", "routing": None,
-     "rule": lambda ctx: ctx["source"] == "myfans"
+     "rule": lambda ctx: ctx["source"] in ("myfans", "creator-pack")
      or (not ctx["code"]
          and creator_signature_of(ctx["name"]) is not None)},
     {"key": "other", "folder": "未知", "routing": None,

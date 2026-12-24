@@ -523,7 +523,7 @@ class UIMixin:
         # 状态变化全部经 _record_event 入账，动态河只读这一份，
         # 与通知同源，不再逐处拼凑。
         colors = {"organize": "pink", "delete": "gray",
-                  "review": "amber"}
+                  "review": "amber", "conflict": "red"}
         for e in reversed((st.get("event_log") or [])[-5:]):
             timed.append((e.get("ts", 0),
                           colors.get(e.get("kind"), "gray"),
@@ -531,6 +531,10 @@ class UIMixin:
         timed.sort(key=lambda x: x[0], reverse=True)
         rows = [(c, a, d, self._feed_when(ts, now_ts))
                 for ts, c, a, d in timed[:5]]
+        trim_alert = st.get("adult_trim_acl_alert")
+        if trim_alert:
+            waiting.append(("red", "目录权限标记丢失",
+                            trim_alert, "需要处理"))
         n_waiting = len(st.get("adult_pending", []))
         if n_waiting:
             waiting.append(("amber", "待删除",
@@ -565,8 +569,12 @@ class UIMixin:
                             next_try))
         conflicts = st.get("adult_code_conflicts") or {}
         if conflicts:
-            waiting.append(("red", "番号冲突",
-                            f"{len(conflicts)} 项已暂停自动处理",
+            first = sorted(conflicts)[0]
+            codes = (conflicts.get(first) or {}).get("codes") or []
+            detail = f"《{first}》认出 {len(codes)} 个番号，已暂停自动处理"
+            if len(conflicts) > 1:
+                detail += f"；另有 {len(conflicts) - 1} 项"
+            waiting.append(("red", "番号冲突", detail,
                             "待核对文件名"))
         waiting_config = st.get("adult_waiting_config") or {}
         if waiting_config:
@@ -628,6 +636,10 @@ class UIMixin:
                          "路径是否正确，再回设置页重新选一次")
         elif n_code_conflicts:
             hero_tone, hero_title = "warn", f"有 {n_code_conflicts} 项番号冲突，已暂停自动处理"
+            _first = sorted(st.get("adult_code_conflicts") or {})[0]
+            hero_note = (f"《{_first}》里认出多个番号；核对文件名，"
+                         "同一作品只留一个番号，不同作品拆到各自"
+                         "文件夹后自动继续")
         elif n_pending:
             hero_tone, hero_title = "warn", f"有 {n_pending} 项等你批准"
         elif n_review:

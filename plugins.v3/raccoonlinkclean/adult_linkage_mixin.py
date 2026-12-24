@@ -50,6 +50,24 @@ class AdultLinkageMixin:
                 changed = False
                 for key, p, st in candidates:
                     if key in links:
+                        # 与视频链对齐：已登记条目同 inode 换了
+                        # 路径（改名/平移）必须更新账本，旧实现
+                        # 直接 continue 丢弃新路径，账本永久 stale，
+                        # 侦测把旧路径缺失误判为删除（2026-12-22）。
+                        entry = links[key]
+                        new_lib = lib_by_inode[key]
+                        if entry.get("lib") != new_lib or entry.get("dl") != p:
+                            entry["lib"] = new_lib
+                            entry["dl"] = p
+                            entry.pop("copy_moved_review", None)
+                            changed = True
+                            events = getattr(
+                                self, "_pending_move_events", None)
+                            if events is None:
+                                events = self._pending_move_events = []
+                            events.append(("adult", "adult_links", key,
+                                           entry.get("title") or key,
+                                           "rename"))
                         continue
                     rel = os.path.relpath(p, dl_root)
                     # fp_size/fp_mtime 是配对文件的指纹：双侧是
@@ -85,7 +103,26 @@ class AdultLinkageMixin:
                             if register_fingerprint(lk, st):
                                 changed = True
                             break
+                # 复制式搬移（分类迁移复制+删旧）：同 inode 索引
+                # 找不到，靠对端账本/同名同大小识别，repoint 并
+                # 标记人工确认。79+17 条 stale 注册靠这条在部署
+                # 后首轮 bootstrap 修正，抑制到期不再入队。
+                for key in list(links.keys()):
+                    entry = links[key]
+                    lib_state, _ = self._observe_path(entry.get("lib", ""))
+                    dl_state, _ = self._observe_path(entry.get("dl", ""))
+                    if lib_state != "missing" or dl_state != "present":
+                        continue
+                    moved = self._resolve_moved_counterpart(
+                        "adult", "adult_links", key, entry,
+                        (dl_root, lib_root), "left")
+                    if moved is not None:
+                        self._apply_moved_counterpart(
+                            "adult", "adult_links", key, entry,
+                            "left", moved)
+                        changed = True
                 if changed:
+                    self._flush_move_events()
                     self._save_state()
                 count = len(links)
             self._adult_ready = True

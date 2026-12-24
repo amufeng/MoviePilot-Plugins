@@ -1596,6 +1596,7 @@ class AdultScrapeMixin:
                 meta["poster_source"] = "frame"
                 meta["poster_frame_face"] = bool(
                     frame_result.get("face"))
+                meta["poster_hash"] = frame_result.get("hash")
         if stems:
             thumbs = self._adult_actor_thumbs(meta, lib_dir)
             self._adult_write_metadata(lib_dir, stems, meta, code, thumbs)
@@ -1611,7 +1612,7 @@ class AdultScrapeMixin:
         entry["meta"] = {key: meta.get(key) for key in
                           ("title", "original_title", "date", "actors", "tags",
                            "maker", "series", "score", "cover",
-                           "title_zh", "plot", "actor_avatars", "poster_source",
+                           "title_zh", "plot", "actor_avatars", "poster_source", "poster_hash",
                            "poster_frame_face", "source", "tpdb_id",
                            "javrate_id", "previews", "poster_detail")}
         entry["meta_written_at"] = time.time()
@@ -1792,6 +1793,7 @@ class AdultScrapeMixin:
         stems = self._adult_effective_stems(lib_dir, stems_override)
         poster_source = None
         frame_face = None
+        poster_hash = None
         if stems and self._adult_category(name, code) == "domestic":
             # 国产兜底的海报走视频抽帧（feng 2026-12-03 拍板，
             # 取代 2026-12-02 夜「约束内无干净路线」的评估）：
@@ -1805,6 +1807,7 @@ class AdultScrapeMixin:
             if frame_result:
                 poster_source = "frame"
                 frame_face = bool(frame_result.get("face"))
+                poster_hash = frame_result.get("hash")
             thumbs = self._adult_actor_thumbs(fb, lib_dir)
             self._adult_write_metadata(lib_dir, stems, fb, code, thumbs)
         elif stems:
@@ -1857,6 +1860,7 @@ class AdultScrapeMixin:
                                "actors": fb["actors"],
                                "actor_avatars": fb.get("actor_avatars"),
                                "poster_source": poster_source,
+                               "poster_hash": poster_hash,
                                "poster_frame_face": frame_face,
                                "source": fb.get("source")})
         entry["meta_fallback"] = True
@@ -2252,6 +2256,11 @@ class AdultScrapeMixin:
         only refreshes the stamp."""
         if not isinstance(entry, dict) or entry.get("code"):
             return None
+        if entry.get("creator_pack"):
+            # A creator pack's filename conclusion is final
+            # (feng 2026-12-22): no source claims generic
+            # numbering, so no 30-day recheck job.
+            return None
         meta = entry.get("meta") or {}
         if not entry.get("meta_fallback") \
                 or meta.get("source") != "filename":
@@ -2284,10 +2293,14 @@ class AdultScrapeMixin:
         identity = identity or western_identity_name(
             meta.get("title")) or western_identity_name(name) \
             or name
+        pack = (isinstance(prefetched, dict)
+                and prefetched.get("category") == "creator") \
+            or bool(entry.get("creator_pack"))
+        lib_source = "creator-pack" if pack else "filename"
         lib_dir = self._adult_current_lib_dir(
             name, None,
             self._adult_expected_lib_dir(
-                name, None, identity, source="filename"))
+                name, None, identity, source=lib_source))
         try:
             validate_path(lib_dir, self._adult_library_root,
                           include_root=False)
@@ -2296,16 +2309,18 @@ class AdultScrapeMixin:
         stems = self._adult_effective_stems(lib_dir, stems_override)
         poster_source = None
         frame_face = None
+        poster_hash = None
         if stems:
             frame_result = self._adult_frame_poster(
                 name, lib_dir, self._adult_cover_stems(lib_dir, stems))
             if frame_result:
                 poster_source = "frame"
                 frame_face = bool(frame_result.get("face"))
+                poster_hash = frame_result.get("hash")
             self._adult_write_metadata(lib_dir, stems, meta, name, {})
         lib_dir = self._adult_rename_to_identity(
             name, None, lib_dir, identity=identity,
-            source="filename")
+            source=lib_source)
         self._adult_reconcile_delivered(name, lib_dir, stems)
         entry.pop("meta_missing_until", None)
         entry.pop("meta_missing", None)
@@ -2318,15 +2333,23 @@ class AdultScrapeMixin:
             "title": meta.get("title"),
             "actors": [],
             "poster_source": poster_source,
+            "poster_hash": poster_hash,
             "poster_frame_face": frame_face,
             "source": "filename"})
         entry["meta_fallback"] = True
+        if pack:
+            entry["creator_pack"] = True
         entry["meta_written_at"] = time.time()
         entry["fallback_retry_at"] = \
             time.time() + FALLBACK_RETRY_SECONDS
         (self._state.get("adult_organize_hold") or {}).pop(
             name, None)
-        if isinstance(prefetched, dict) \
+        if pack:
+            self._audit(
+                "adult_creator_pack_fallback", name,
+                f"创作者整包（通用编号视频）文件名兜底入库："
+                f"{str(meta.get('title') or '')[:60]}")
+        elif isinstance(prefetched, dict) \
                 and prefetched.get("category") == "domestic":
             self._audit(
                 "adult_keyword_domestic_fallback", name,
@@ -2380,7 +2403,7 @@ class AdultScrapeMixin:
                 entry["meta"] = {key: merged.get(key) for key in
                                   ("title", "original_title", "date", "actors",
                                    "tags", "maker", "series", "score", "cover",
-                                   "title_zh", "plot", "actor_avatars", "poster_source",
+                                   "title_zh", "plot", "actor_avatars", "poster_source", "poster_hash",
                                    "source", "tpdb_id", "previews")}
                 if merged.get("plot") and merged.get("title_zh"):
                     entry.pop("plot_retry", None)
@@ -2773,6 +2796,8 @@ class AdultScrapeMixin:
 
             def _job_eligible(entry_name, entry):
                 if entry_name in code_conflicts:
+                    return False
+                if entry.get("creator_pack"):
                     return False
                 # Code-bearing entries ride the JavDB route;
                 # code-less western entries ride TPDB, and only

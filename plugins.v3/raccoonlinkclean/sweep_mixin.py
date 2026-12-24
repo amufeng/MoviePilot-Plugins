@@ -514,6 +514,10 @@ class SweepMixin:
         if not self._save_state():
             return
         if candidates:
+            self._record_event(
+                "sweep", "清死种校验",
+                f"登记 {len(candidates)} 条种子做完整性校验，结果不明确的一律保留")
+            self._save_state()
             self._notify(f"浣熊 · 死种清道夫（{source}）",
                          f"已登记 {len(candidates)} 条种子做完整性校验；结果不明确的一律保留，"
                          "校验完成后会再按磁盘上的实际文件核对一遍，才决定清不清。")

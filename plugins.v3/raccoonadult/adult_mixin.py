@@ -16,7 +16,8 @@ from .adult import (ADULT_CATEGORY_FOLDER_NAMES,
                     ADULT_CATEGORY_FOLDERS, adult_category_folder,
                     adult_classify_category,
                     adult_code_of, adult_codes_of, adult_folder_name,
-                    classify_part_name, episode_assignments,
+                    classify_part_name, creator_pack_videos,
+                    episode_assignments,
                     episode_stem_name, parse_cd_stem,
                     parse_episode_stem, residue_search_token,
                     unknown_meta_from_name, western_fallback_meta,
@@ -63,20 +64,57 @@ class AdultMixin:
                 codes.update(adult_codes_of(os.path.basename(path)))
         return tuple(sorted(codes))
 
+    def _adult_creator_pack(self, name, files):
+        """Creator pack (feng 2026-12-22): a folder with no
+        real code whose videos are all camera generic
+        numbering (IMG-0007 / VIDEO-20 …) lands as a creator
+        work — folder name is the identity, parts ship in TV
+        form. A bare video file is never a pack."""
+        if os.path.splitext(name)[1].lower() \
+                in self._ADULT_VIDEO_EXTS:
+            return False
+        videos = [os.path.basename(p) for p in files
+                  if os.path.splitext(p)[1].lower()
+                  in self._ADULT_VIDEO_EXTS]
+        return creator_pack_videos(name, videos)
+
     def _adult_set_code_conflict(self, name, codes):
+        # 冲突产生/变化/解除都入统一事件账（2026-12-22 feng
+        # 报告：状态行说看动态，动态里却没有——此前只写审计）。
+        # 存量冲突无事件时补记一次，升级后下一轮巡检即在动态
+        # 可见，不擅自解除冲突本身。
         with _state_guard(self):
             conflicts = self._state.setdefault(
                 "adult_code_conflicts", {})
             if len(codes) > 1:
                 normalized = list(codes)
                 current = conflicts.get(name)
-                if isinstance(current, dict) \
-                        and current.get("codes") == normalized:
-                    return False
-                conflicts[name] = {"codes": normalized,
-                                   "updated_at": int(time.time())}
-                return True
-            return conflicts.pop(name, None) is not None
+                unchanged = isinstance(current, dict) \
+                    and current.get("codes") == normalized
+                if not unchanged:
+                    conflicts[name] = {"codes": normalized,
+                                       "updated_at": int(time.time())}
+                logged = any(
+                    e.get("kind") == "conflict"
+                    and name in str(e.get("detail") or "")
+                    for e in self._state.get("event_log") or [])
+                if not unchanged or not logged:
+                    shown = "、".join(normalized[:3])
+                    if len(normalized) > 3:
+                        shown += f" 等 {len(normalized)} 个"
+                    getattr(self, "_record_event", lambda *a: None)(
+                        "conflict", "番号冲突",
+                        f"《{name}》里认出多个番号（{shown}），"
+                        "已暂停自动处理；核对文件名，同一作品只留"
+                        "一个番号，不同作品拆到各自文件夹后自动继续")
+                    return True
+                return False
+            cleared = conflicts.pop(name, None) is not None
+            if cleared:
+                getattr(self, "_record_event", lambda *a: None)(
+                    "conflict", "番号冲突已解除",
+                    f"《{name}》只剩一个番号，恢复自动处理")
+            return cleared
 
     def _adult_has_code_conflict(self, name, files=None):
         # Identity is computed where the source files are
@@ -105,6 +143,9 @@ class AdultMixin:
                 "adult_waiting_config", {})
             if name not in waiting:
                 waiting[name] = int(time.time())
+                getattr(self, "_record_event", lambda *a: None)(
+                    "review", "等 JavDB 配置",
+                    f"《{name}》在等 JavDB 配置，配好后自动继续入库")
                 return True
             return False
 
@@ -112,6 +153,205 @@ class AdultMixin:
         with _state_guard(self):
             waiting = self._state.get("adult_waiting_config") or {}
             return waiting.pop(name, None) is not None
+
+    # --- 飞牛目录权限标记巡逻自检（feng 2026-12-22「这个得做」）
+    # 成人库根与品类目录的 system.trim_acl 应用授权条目反复
+    # 丢失（12-20、12-22 凌晨各一次），丢失后整理建目录被拒、
+    # 飞牛删片不清文件，且此前静默失败。实测插件进程可读可写
+    # 该 xattr；条目目录层本就无标记（74 个条目实测全无且删片
+    # 正常），校验深度只到根与品类层。品类目录标记与根逐字节
+    # 一致是飞牛的正常形态，补齐即整表复制根标记（格式私有
+    # 无公开解析，合并条目不可行）；写入前原标记 base64 备份
+    # 进状态可追溯。根标记本身丢失时无源可复制，只告警不静默。
+    _TRIM_ACL = "system.trim_acl"
+
+    def _adult_trim_acl_guard(self):
+        # 防 tick 重入：自愈迁移平移条目期间另一轮巡检不得
+        # 同时动同一品类目录。
+        if getattr(self, "_trim_acl_guard_running", False):
+            return
+        self._trim_acl_guard_running = True
+        try:
+            self._adult_trim_acl_guard_inner()
+        finally:
+            self._trim_acl_guard_running = False
+
+    def _adult_trim_acl_guard_inner(self):
+        root = getattr(self, "_adult_library_root", "") or ""
+        if not root or not hasattr(os, "getxattr") \
+                or not os.path.isdir(root):
+            return
+        try:
+            root_acl = os.getxattr(root, self._TRIM_ACL)
+        except OSError:
+            root_acl = None
+        if not root_acl:
+            # 根标记丢失是唯一人工项：库根父目录插件无写权，
+            # 无法像品类层那样换自有目录自愈，只能明确告警。
+            self._adult_trim_acl_alert(
+                "成人库根目录的权限标记丢失，整理和删片会失败，"
+                "请在飞牛应用中心重新授权成人库目录")
+            return
+        self._adult_trim_acl_recover_leftovers(root, root_acl)
+        fixed, failed = [], []
+        for name in ADULT_CATEGORY_FOLDER_NAMES:
+            path = os.path.join(root, name)
+            if not os.path.isdir(path):
+                continue
+            try:
+                current = os.getxattr(path, self._TRIM_ACL)
+            except OSError:
+                current = None
+            if current == root_acl:
+                continue
+            self._adult_trim_acl_backup(name, current)
+            try:
+                os.setxattr(path, self._TRIM_ACL, root_acl)
+                if os.getxattr(path, self._TRIM_ACL) != root_acl:
+                    raise OSError("readback mismatch")
+                fixed.append(name)
+                continue
+            except OSError as e:
+                logger.info(
+                    f"浣熊 {name} 标记无权直写（{e}），走自愈迁移")
+            # 真自愈（feng 2026-12-22「插件跑起来自己解决」）：
+            # 品类目录非插件属主时写标记被拒，换成插件自有
+            # 目录——新建临时品类目录写好标记，条目逐个 rename
+            # 平移（同文件系统硬链接不断、最终路径同名，账本
+            # 与飞牛条目路径不变），空旧目录移除后改名就位。
+            try:
+                self._adult_trim_acl_self_heal(root, name, root_acl)
+                fixed.append(name)
+            except OSError as e:
+                failed.append(name)
+                logger.error(
+                    f"浣熊 目录权限标记自愈失败 {name}: {e}")
+        if fixed:
+            with _state_guard(self):
+                getattr(self, "_record_event", lambda *a: None)(
+                    "review", "已修复目录权限标记",
+                    f"{'、'.join(fixed)} 文件夹的权限标记丢失，"
+                    "已自动补齐")
+                if not failed:
+                    self._state.pop("adult_trim_acl_alert", None)
+            self._save_state()
+            logger.info(
+                f"浣熊 目录权限标记已补齐: {'、'.join(fixed)}")
+        if failed:
+            # 部分修复、部分失败时失败必须照常告警，不能被
+            # 修复成功的动态盖住。自愈迁移也失败才走到这里，
+            # 下一轮巡检会重试；人工补救按实测写：重新授权
+            # 根目录不会传到已存在的品类文件夹（fnos-MoviePilot
+            # issue #5），须把品类文件夹单独加入可访问目录。
+            self._adult_trim_acl_alert(
+                f"{'、'.join(failed)} 文件夹的权限标记丢失，"
+                "自动修复未成功，整理和删片会失败，下一轮巡检"
+                "会重试；也可请在飞牛应用中心把这些品类文件夹"
+                "单独加入可访问目录，只重新授权成人库根目录"
+                "不会传到已存在的品类文件夹")
+        elif not fixed:
+            with _state_guard(self):
+                if self._state.pop("adult_trim_acl_alert", None):
+                    self._save_state()
+
+    def _adult_trim_acl_backup(self, name, current):
+        import base64
+        with _state_guard(self):
+            backups = self._state.setdefault(
+                "adult_trim_acl_backups", [])
+            backups.append({
+                "ts": int(time.time()), "folder": name,
+                "acl_b64": base64.b64encode(current).decode()
+                if current else None})
+            del backups[:-20]
+
+    def _adult_trim_acl_self_heal(self, root, name, root_acl):
+        """换自有品类目录自愈：临时目录写标记→条目平移→
+        空旧目录移除→改名就位。任一步失败回滚条目并抛错，
+        原目录保持原样。迁移清单入状态备份可追溯。"""
+        path = os.path.join(root, name)
+        mode = os.stat(path).st_mode & 0o7777
+        entries = sorted(os.listdir(path))
+        with _state_guard(self):
+            backups = self._state.setdefault(
+                "adult_trim_acl_backups", [])
+            backups.append({
+                "ts": int(time.time()), "folder": name,
+                "self_heal_entries": entries})
+            del backups[:-20]
+        tmp = os.path.join(
+            root, f".{name}.selfheal-{os.getpid()}-{int(time.time())}")
+        os.mkdir(tmp)
+        moved = []
+        try:
+            os.chmod(tmp, mode)
+            os.setxattr(tmp, self._TRIM_ACL, root_acl)
+            if os.getxattr(tmp, self._TRIM_ACL) != root_acl:
+                raise OSError("readback mismatch")
+            for entry in entries:
+                os.rename(os.path.join(path, entry),
+                          os.path.join(tmp, entry))
+                moved.append(entry)
+            os.rmdir(path)
+        except OSError:
+            for entry in reversed(moved):
+                try:
+                    os.rename(os.path.join(tmp, entry),
+                              os.path.join(path, entry))
+                except OSError:
+                    pass
+            try:
+                os.rmdir(tmp)
+            except OSError:
+                pass
+            raise
+        try:
+            os.rename(tmp, path)
+        except OSError:
+            # 旧目录已移除、条目在临时目录：重试一次，仍失败
+            # 抛错告警，下一轮巡检的残留恢复会改名就位。
+            os.rename(tmp, path)
+        if os.getxattr(path, self._TRIM_ACL) != root_acl:
+            raise OSError("readback mismatch after self-heal")
+        logger.info(
+            f"浣熊 {name} 权限标记自愈完成，平移 {len(moved)} 项")
+
+    def _adult_trim_acl_recover_leftovers(self, root, root_acl):
+        """上轮自愈中断残留的临时品类目录：品类名缺失时
+        改名就位；品类名已存在且残留为空则清理。"""
+        try:
+            names = os.listdir(root)
+        except OSError:
+            return
+        for entry in names:
+            if ".selfheal-" not in entry or not entry.startswith("."):
+                continue
+            category = entry[1:].split(".selfheal-")[0]
+            if category not in ADULT_CATEGORY_FOLDER_NAMES:
+                continue
+            tmp = os.path.join(root, entry)
+            path = os.path.join(root, category)
+            if not os.path.isdir(tmp):
+                continue
+            try:
+                if not os.path.isdir(path):
+                    os.rename(tmp, path)
+                    logger.info(
+                        f"浣熊 自愈残留 {entry} 已改名就位")
+                elif not os.listdir(tmp):
+                    os.rmdir(tmp)
+            except OSError as e:
+                logger.error(f"浣熊 自愈残留恢复失败 {entry}: {e}")
+
+    def _adult_trim_acl_alert(self, text):
+        with _state_guard(self):
+            if self._state.get("adult_trim_acl_alert") == text:
+                return
+            self._state["adult_trim_acl_alert"] = text
+            getattr(self, "_record_event", lambda *a: None)(
+                "review", "目录权限标记丢失", text)
+        self._save_state()
+        logger.error(f"浣熊 {text}")
 
     def _adult_classify_folder(self, name, code, source=None):
         """The category folder for one entry under this
@@ -444,6 +684,15 @@ class AdultMixin:
                             new_name = base + tail + ext
                     if new_name is None:
                         new_name = os.path.basename(source)
+                if tv_form and (source in new_stems
+                                or new_name != os.path.basename(source)):
+                    # TV form is flat by design (RT36): episodes
+                    # and their renamed subtitles land in the
+                    # entry folder root even when the download
+                    # pack nests them in a subfolder (creator
+                    # pack 生活/…, 2026-12-22) — a nested episode
+                    # is not part of the series shape 飞牛 reads.
+                    folder = ""
                 dest_rels[source] = os.path.join(folder, new_name) if folder else new_name
             taken = set()
             for source in sorted(files):
@@ -603,6 +852,37 @@ class AdultMixin:
         # 步，落盘步按同一身份落盘（它内部重走原站层只是复核，
         # 结论标题若与计划身份不同，以计划身份落盘、待日后重
         # 刮再对齐，绝不让资源与视频分家）。
+        if not code and resolved is None \
+                and self._adult_creator_pack(name, files):
+            # Creator pack gate (feng 2026-12-22): generic
+            # numbering is not a catalogue code, so the pack
+            # concludes here on the filename fallback as a
+            # creator work — no source query, frame poster,
+            # TV-form parts. Classify on lands it in the
+            # creator folder, off at the library root (the
+            # category layer is the only thing the switch
+            # moves; unlike unknown, a creator pack has a
+            # decided identity either way).
+            pack_meta = unknown_meta_from_name(name)
+            unknown_identity = western_identity_name(
+                pack_meta.get("title")) or western_identity_name(
+                    adult_folder_name(name, None)) \
+                or adult_folder_name(name, None)
+            resolved = ("unknown", {
+                "meta": pack_meta,
+                "identity": unknown_identity,
+                "category": "creator"})
+            (self._state.get("adult_organize_hold")
+             or {}).pop(name, None)
+            try:
+                dest_dir, dest_rels = self._adult_dest_plan(
+                    name, None, files, is_dir, src_entry,
+                    identity=unknown_identity,
+                    source="creator-pack")
+            except SafetyError as exc:
+                return ("failed",
+                        f"成人目标目录不安全：{exc}",
+                        code, 0, None, [])
         if not code and resolved is None \
                 and self._adult_tpdb_enabled() \
                 and self._adult_category(name, None) == "western":
@@ -786,7 +1066,12 @@ class AdultMixin:
                     dest_dir, dest_rels = self._adult_dest_plan(
                         name, code, files, is_dir, src_entry,
                         identity=plan_identity, tv_form=True,
-                        source=("filename"
+                        source=("creator-pack"
+                                if resolved[0] == "unknown"
+                                and isinstance(resolved[1], dict)
+                                and resolved[1].get("category")
+                                == "creator"
+                                else "filename"
                                 if resolved[0] == "unknown"
                                 else resolved[1].get("source")
                                 if isinstance(resolved[1], dict)
@@ -1341,7 +1626,7 @@ class AdultMixin:
                     results.append(f"{code or name}" + (f"（{nfiles} 份文件）" if nfiles > 1 else ""))
                     self._audit("adult_organized", name,
                                 f"番号 {code or '无（按文件夹名）'}，硬链接 {nfiles} 份文件进成人库")
-                    self._record_event(
+                    getattr(self, "_record_event", lambda *a: None)(
                         "organize", "成人整理",
                         f"{code or name} · 已入库")
                     changed = True
@@ -1431,6 +1716,12 @@ class AdultMixin:
 
     @_serialized_state
     def _adult_detect(self):
+        """成人联动删除侦测已收敛到 RaccoonLinkClean（2026-12-22
+        换目录误判修复）：双插件双账本双侦测是误判温床，本插件
+        只保留刮削/整理与账本维护，不再入队任何联动删除。
+        存量 adult_pending 的到期处置（_adult_execute_pendings）
+        保留，排空后自然停摆；双侧都缺失的账本条目照常注销，
+        双侧恢复的存量待删照常撤销。"""
         if self._adult_det_busy or not self._adult_ready:
             return
         if not self._validated_pair("成人", self._adult_download_root, self._adult_library_root):
@@ -1439,19 +1730,6 @@ class AdultMixin:
         try:
             links = self._state.setdefault("adult_links", {})
             pend = self._state.setdefault("adult_pending", [])
-            pend_keys = {p.get("key") for p in pend}
-            appr_keys = {i.get("key") for i in self._state.get("pending_approval", [])
-                         if i.get("kind") == "adult"}
-            # 人工复核中的条目也算已排队：侦测不得再生成第二项，
-            # 否则复核重新排队时与侦测项叠加成重复待删。
-            for entry in self._state.get("legacy_pending_review", []) or []:
-                item = entry.get("item") if isinstance(entry, dict) else None
-                if isinstance(item, dict) and item.get("kind") == "adult" \
-                        and item.get("key"):
-                    appr_keys.add(item["key"])
-            rejected = self._state.get("adult_rejected", {})
-            now = time.time()
-            due = now + self._delete_delay_minutes * 60
             changed = False
             for key in list(links.keys()):
                 pair = links[key]
@@ -1471,33 +1749,12 @@ class AdultMixin:
                     self._purge_stale_approvals("adult", key)
                     changed = True
                     continue
-                if pair.get("delete_rejected"):
-                    continue
-                if key in pend_keys or key in appr_keys:
-                    continue
-                if key in rejected and now - float(rejected.get(key, 0)) < 30 * 86400:
-                    continue
-                if not lib_ok:
-                    target = pair["dl"]
-                    evidence = ("成人库里这份已经删了，成人下载目录里"
-                                "对应的原件跟着删，腾出空间")
-                    scene = self.SCENE_ADULT_LIBRARY_DELETED
-                else:
-                    target = pair["lib"]
-                    evidence = ("成人下载目录里这份已经不在了，"
-                                "成人库里的整理份跟着删")
-                    scene = self.SCENE_ADULT_DOWNLOAD_DELETED
-                pend.append({"id": uuid.uuid4().hex, "kind": "adult", "key": key,
-                             "twin": target, "lib": pair["lib"], "dl": pair["dl"],
-                             "detected": now, "due": due, "evidence": evidence,
-                             "reason": evidence, "scene": scene})
-                pend_keys.add(key)
-                changed = True
-                logger.info(f"浣熊 成人联动待删: {target}")
+                # 一侧缺失：不入队。联动删除由 RaccoonLinkClean
+                # 统一侦测（含移动识别与批量熔断）。
             if changed:
                 self._save_state()
         except Exception as e:
-            logger.error(f"浣熊 成人删除侦测异常: {e}", exc_info=True)
+            logger.error(f"浣熊 成人账本维护异常: {e}", exc_info=True)
         finally:
             self._adult_det_busy = False
             self._state["adult_last_detect"] = time.time()
@@ -2021,6 +2278,8 @@ class AdultMixin:
             meta = entry.get("meta")
             source = meta.get("source") \
                 if isinstance(meta, dict) else None
+            if entry.get("creator_pack"):
+                source = "creator-pack"
             try:
                 category = self._adult_classify_folder(
                     name, entry.get("code"), source) \

@@ -61,7 +61,7 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
     plugin_name = "浣熊成人刮削"
     plugin_desc = "成人内容自动刮削入库，支持飞牛、Emby、绿联"
     plugin_icon = "raccoonadult.png"
-    plugin_version = "0.1.9"
+    plugin_version = "0.1.10"
     plugin_author = "feng & Muse"
     author_url = ""
     plugin_config_prefix = "raccoonadult_"
@@ -926,6 +926,11 @@ class RaccoonAdult(UIMixin, TransferMixin, AdultMixin, AdultScrapeMixin,
                 self._auto_execute_approvals()
             self._process_tail_cleanup_pending()
             if self._adult_enabled and self._adult_ready:
+                # 目录权限标记巡逻自检（每轮，根+品类层几个
+                # xattr 读取，廉价）：标记丢失先补齐再整理/删片，
+                # 不再静默失败。
+                self._adult_trim_acl_guard()
+                self._adult_poster_dedupe_guard()
                 _now = time.time()
                 if _now - float(self._state.get("adult_last_organize", 0)) >= 600:
                     self._start_background(self._adult_organize_pass)

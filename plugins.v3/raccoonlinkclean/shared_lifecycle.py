@@ -409,6 +409,33 @@ class SharedLifecycleMixin:
                 check_counterpart = False
         elif counterpart_state != "missing":
             return None, "配对的另一侧已恢复或仍然存在"
+        if check_counterpart and counterpart_state == "missing":
+            # 复活校验升级（入队/到期/批准/执行四时点共用本闸）：
+            # 对端旧路径缺失不等于已删除，先在配对根内找搬移后
+            # 的文件（同 inode 或同名同大小/对端账本命中），找到
+            # 即 repoint 并拒绝删除。复制式搬移标记未清同样拒绝。
+            live_entry = self._state.get(item["source_ledger"], {}).get(item["key"])
+            if isinstance(live_entry, Mapping) and live_entry.get("copy_moved_review"):
+                return None, "库侧已换新文件，人工确认前不联动删除"
+            lane = QUEUE_LANES.get(item["source_queue"], "video")
+            missing_side = ("left" if item["counterpart"] == item["library_path"]
+                            else "right")
+            entry_for_resolve = dict(live_entry) if isinstance(
+                live_entry, Mapping) else {
+                    "lib": item["library_path"], "dl": item["download_path"],
+                    "view": item["library_path"], "src": item["download_path"],
+                    "fp_size": item.get("fp_size")}
+            moved = self._resolve_moved_counterpart(
+                lane, item["source_ledger"], item["key"],
+                entry_for_resolve, item["pair_roots"], missing_side)
+            if moved is not None:
+                if isinstance(live_entry, dict):
+                    self._apply_moved_counterpart(
+                        lane, item["source_ledger"], item["key"],
+                        live_entry, missing_side, moved)
+                    self._flush_move_events()
+                    self._save_state()
+                return None, "配对文件只是换了目录，已更新账本，不删除"
         generation_id = item["relationship"].get("file_generation_id")
         store = self._relationship_store()
         siblings = [edge for edge in store.relations_for_generation(generation_id)
@@ -566,6 +593,14 @@ class SharedLifecycleMixin:
             self._state["pending_approval"] = kept
             self._state["approval_reconfirm_required"] = True
             removed = True
+        if removed:
+            # 配对复活取消待删/待批：不写审计（流水噪音，见
+            # test_delete_workflow 注释），但必须进统一事件
+            # 记录，否则用户只看到清单项静默消失（2026-12-21
+            # 信息沟通面统一口径）。
+            self._record_event(
+                "pending_cancelled", "待删已取消",
+                "配对文件已恢复，对应待删项已取消，不删除")
         return removed
 
     def _detect_shared_operations(self, lanes=None, snapshot=None,
@@ -672,6 +707,7 @@ class SharedLifecycleMixin:
                 "fact": fact,
             } for fact in snapshot.get("facts", ())]
         processed_keys = set() if loop_deadline is not None else None
+        copy_review_cleared = 0
         unprocessed = {}
         loop_count = 0
         for obs_index, observation in enumerate(observations):
@@ -715,28 +751,68 @@ class SharedLifecycleMixin:
             if not isinstance(entry, Mapping):
                 continue
             source_queue = observation.get("source_queue")
+            if observation.get("moved"):
+                # 换目录不是删除：已有待删/待批按 key 撤销（关系
+                # id 已随路径变化，不能只按旧 rid 匹配）。
+                pending_before = len(pending)
+                pending[:] = [item for item in pending
+                              if not (legacy_source_queue(item) == source_queue
+                                      and str(item.get("key")) == key)]
+                approvals_before = len(approvals)
+                approvals[:] = [item for item in approvals
+                                if not (item.get("kind") == QUEUE_KINDS.get(source_queue)
+                                        and str(item.get("key")) == key)]
+                if len(pending) != pending_before or len(approvals) != approvals_before:
+                    self._state["approval_reconfirm_required"] = True
+                    self._record_event(
+                        "pending_cancelled", "待删已取消",
+                        "文件只是换了目录，对应待删项已取消，不删除")
+                changed = True
             if states == ("present", "present"):
                 identities_match = all(
                     f"{observed.get('dev')}:{observed.get('ino')}" == key
                     for observed in (left_stat, right_stat))
                 if not identities_match:
                     continue
+                # 双侧都在且 inode 与账本键一致 = 硬链接身份已
+                # 恢复：复制式搬移的人工确认标记随之清除，联动
+                # 自动恢复，不再靠停机改状态（2026-12-22 恢复
+                # 80 条硬链接后标记只能手工清）。路径没变也清，
+                # 这正是原地恢复硬链接的形态。
                 markers = [marker for marker in
-                           ("lib_replaced", "nlink_blocked", "dry_notified")
+                           ("lib_replaced", "nlink_blocked", "dry_notified",
+                            "copy_moved_review")
                            if marker in entry]
                 indexed = (
                     (source_queue, key) in pending_by_queue_key
                     or (QUEUE_KINDS.get(source_queue), key)
                     in approval_by_kind_key)
-                if indexed or unresolved_rids:
+                if indexed:
+                    # 双侧恢复（含换目录后 bootstrap 已 repoint）：
+                    # 待删项的关系 id 是旧路径算的，按 queue+key
+                    # 撤销，不能只按新 rid 匹配。
+                    pending[:] = [item for item in pending
+                                  if not (legacy_source_queue(item) == source_queue
+                                          and str(item.get("key")) == key)]
+                    approvals[:] = [item for item in approvals
+                                    if not (item.get("kind") == QUEUE_KINDS.get(source_queue)
+                                            and str(item.get("key")) == key)]
+                    self._state["approval_reconfirm_required"] = True
+                    self._record_event(
+                        "pending_cancelled", "待删已取消",
+                        "配对文件已恢复，对应待删项已取消，不删除")
+                    changed = True
+                elif unresolved_rids:
                     rid = relation_id_for(ledger, key, entry)
-                    if indexed or rid in unresolved_rids:
+                    if rid in unresolved_rids:
                         if self._drop_relation_operations(
                                 rid, source_queue, key):
                             changed = True
                 for marker in markers:
                     entry.pop(marker, None)
                     changed = True
+                    if marker == "copy_moved_review":
+                        copy_review_cleared += 1
                 if markers:
                     store = getattr(self, "_graph_store_obj", None)
                     if store is not None:
@@ -753,6 +829,13 @@ class SharedLifecycleMixin:
                         ledger, key, rid, source_queue, right_path,
                         "delete_file_obsolete",
                         "双侧端点已确认缺失，仅注销关系", defer_save=True)
+        if copy_review_cleared:
+            self._record_event(
+                "link_copy_review_cleared", "联动已恢复",
+                f"{copy_review_cleared} 份文件硬链接已恢复，"
+                "人工确认标记已清除，联动删除恢复正常")
+            self._audit("link_copy_review_cleared", "linkage",
+                        f"硬链接恢复自动清标记 {copy_review_cleared} 条")
         if unprocessed:
             lane_cursors = snapshot.get("_lane_cursors") or {}
             for lane, count in unprocessed.items():
@@ -784,6 +867,147 @@ class SharedLifecycleMixin:
             self._audit("relationship_graph_unavailable", "linkage",
                         f"关系图未能安全持久化，本轮不创建待删操作：{type(exc).__name__}")
             return []
+        # 指纹/身份变化发生在入队前时，计划被 gate 挡下（blocked）。
+        # 若直接丢弃，关系永久静默卡死：用户删了库侧、原件永远
+        # 留着且无任何提示（2026-12-21 测试树对齐时实证）。与
+        # 入队后变化的到期处置对齐：注销关系 + 审计 + 事件记录，
+        # 文件保留不删。not_single_link 等可恢复状态不在此列，
+        # 等条件恢复后正常入队。
+        for plan in plans:
+            if plan.get("lane") not in requested or plan.get("action") != "blocked":
+                continue
+            if (plan.get("gate") or {}).get("code") not in (
+                    "fingerprint_mismatch", "identity_mismatch"):
+                continue
+            ledger, key = plan.get("ledger"), str(plan.get("relationship_key"))
+            entry = self._state.get(ledger, {}).get(key)
+            if not isinstance(entry, Mapping):
+                continue
+            rid = relation_id_for(ledger, key, entry)
+            if rid in self._state.get("retired_relationships", {}):
+                continue
+            title = entry.get("title") or key
+            self._retire_relation_direct(
+                ledger, key, rid, plan.get("source_queue"), plan.get("target"),
+                "link_fingerprint_stale",
+                "侦测时目标文件指纹与登记不一致，注销联动关系，文件保留不删",
+                defer_save=True)
+            self._record_event(
+                "link_retired", "联动关系已注销",
+                f"《{title}》文件已变化，不再联动删除，文件保留")
+            changed = True
+        if self._flush_move_events():
+            changed = True
+        # blocked 不再静默丢弃：每条关系每个阻断原因记一次事件
+        # （指纹/身份注销已在上面单独处理）。用户必须看得见
+        # 「为什么没删」，否则 stale 账本永远无人察觉。
+        for plan in plans:
+            if plan.get("lane") not in requested or plan.get("action") != "blocked":
+                continue
+            gate_code = (plan.get("gate") or {}).get("code")
+            if gate_code in ("fingerprint_mismatch", "identity_mismatch"):
+                continue
+            ledger, key = plan.get("ledger"), str(plan.get("relationship_key"))
+            entry = self._state.get(ledger, {}).get(key)
+            if not isinstance(entry, Mapping):
+                continue
+            blockers = plan.get("action_blockers") or []
+            notice_code = gate_code if gate_code != "ok" else ",".join(blockers)
+            if not notice_code or notice_code in (
+                    "already_pending", "pending_approval", "inflight_action",
+                    "recently_rejected", "dry_run_already_notified"):
+                continue
+            if entry.get("_blocked_notice_code") == notice_code:
+                continue
+            entry["_blocked_notice_code"] = notice_code
+            title = entry.get("title") or key
+            reason = (plan.get("gate") or {}).get("reason") or notice_code
+            if "copy_moved_review" in blockers:
+                reason = "库侧已换新文件，人工确认前不联动删除"
+            self._record_event(
+                "link_blocked", "联动删除已暂停",
+                f"《{title}》{reason}，文件保留不删")
+            self._audit("link_blocked", plan.get("target"), reason)
+            changed = True
+        # 批量消失熔断：单轮同 lane 入队过多/占比过高/同父目录
+        # 集中消失，几乎必然是整目录搬移或挂载异常而非真删除。
+        # 冻结该 lane 入队并通知，人工确认后在详情页恢复，
+        # 不自动恢复。阈值可配置、默认开。
+        frozen = self._state.setdefault("linkage_frozen_lanes", {})
+        if not isinstance(frozen, dict):
+            frozen = self._state["linkage_frozen_lanes"] = {}
+        enqueue_plans = [plan for plan in plans
+                         if plan.get("lane") in requested
+                         and plan.get("action") == "enqueue"]
+        burst_max = int(getattr(self, "_linkage_burst_max_per_lane", 20) or 20)
+        burst_ratio = float(getattr(self, "_linkage_burst_ratio", 0.10) or 0.10)
+        burst_parent_max = int(getattr(
+            self, "_linkage_burst_max_per_parent", 5) or 5)
+        frozen_lanes_now = set()
+        for lane in sorted({plan["lane"] for plan in enqueue_plans}):
+            lane_plans = [plan for plan in enqueue_plans
+                          if plan["lane"] == lane]
+            if lane in frozen:
+                frozen_lanes_now.add(lane)
+                continue
+            ledger_total = sum(
+                len(self._state.get(ledger) or {})
+                for ledger in self._LANE_LEDGERS.get(lane, ()))
+            parent_counts = {}
+            for plan in lane_plans:
+                parent = os.path.dirname(plan.get("counterpart") or "")
+                parent_counts[parent] = parent_counts.get(parent, 0) + 1
+            max_parent = max(parent_counts.values(), default=0)
+            trigger = None
+            if len(lane_plans) > burst_max:
+                trigger = f"单轮入队 {len(lane_plans)} 项，超过上限 {burst_max} 项"
+            elif len(lane_plans) > burst_parent_max and ledger_total \
+                    and len(lane_plans) / ledger_total > burst_ratio:
+                trigger = (f"单轮入队 {len(lane_plans)} 项，占账本 "
+                           f"{len(lane_plans) / ledger_total:.0%}，"
+                           f"超过 {burst_ratio:.0%}")
+            elif max_parent > burst_parent_max:
+                trigger = f"同一目录下 {max_parent} 项同时消失"
+            if trigger:
+                # 熔断记录必须带触发清单：只记原因和数量时，用户
+                # 在详情页无从核对是哪一批文件消失（2026-12-22
+                # 成人通道熔断 13 项，名单只能事后翻状态存档）。
+                # 清单只存标题与文件名，不存完整路径；最多存
+                # 100 项，超出部分由 count 体现总数。
+                frozen_items = []
+                for plan in lane_plans[:100]:
+                    entry = self._state.get(plan.get("ledger"), {}).get(
+                        str(plan.get("relationship_key")))
+                    title = ""
+                    if isinstance(entry, Mapping):
+                        title = str(entry.get("title") or "")
+                    missing_name = os.path.basename(
+                        plan.get("counterpart") or "")
+                    frozen_items.append({
+                        "title": title or missing_name,
+                        "file": missing_name,
+                    })
+                frozen[lane] = {"ts": time.time(), "reason": trigger,
+                                "count": len(lane_plans),
+                                "items": frozen_items}
+                frozen_lanes_now.add(lane)
+                lane_label = {"video": "视频", "music": "音乐",
+                              "adult": "成人"}.get(lane, lane)
+                self._record_event(
+                    "linkage_frozen", "联动删除已熔断",
+                    f"{lane_label}联动{trigger}，疑似整目录搬移，"
+                    "已冻结入队，核对后在详情页恢复")
+                self._audit("linkage_frozen", lane, trigger)
+                self._notify(
+                    "浣熊 · 联动删除已熔断",
+                    f"{lane_label}联动{trigger}，疑似整目录搬移而非"
+                    "真删除，已冻结入队不删任何文件。请核对目录后"
+                    "在插件详情页点「恢复联动」。")
+                changed = True
+        if frozen_lanes_now:
+            plans = [plan for plan in plans
+                     if not (plan.get("action") == "enqueue"
+                             and plan.get("lane") in frozen_lanes_now)]
         emitted = []
         known_rids = pending_rids | approval_rids
         for plan in plans:
@@ -1061,6 +1285,11 @@ class SharedLifecycleMixin:
         remaining = []
         changed = False
         self._partial_pause_seen = set()
+        # 执行侧单 tick 上限（熔断第二道）：到期项再多也分轮
+        # 处理，每轮都有机会被人工叫停。人工批准整批不受此限。
+        execute_cap = int(getattr(
+            self, "_linkage_execute_max_per_tick", 20) or 20)
+        executed_this_tick = 0
         try:
             for raw in list(pending):
                 item = self._normalize_shared_operation(raw)
@@ -1070,6 +1299,10 @@ class SharedLifecycleMixin:
                 if not self._source_operation_enabled(item["source_queue"]) or now < float(item.get("due", 0) or 0):
                     remaining.append(raw)
                     continue
+                if executed_this_tick >= execute_cap:
+                    remaining.append(raw)
+                    continue
+                executed_this_tick += 1
                 ok, reason = self._shared_delete_gate(item)
                 if not ok:
                     self._audit("delete_file_cancelled", item["target"], reason)
